@@ -56,9 +56,13 @@ def write_config(
     # non-hoisted dep would otherwise split a React context).
     from nextpy_server.config import load_config
 
-    dedup = load_config(project_dir).get("dedup")
+    project_config = load_config(project_dir)
+    dedup = project_config.get("dedup")
     if dedup:
         config["dedup"] = dedup
+    # `allowImports`: .mdx pages may `import` modules; without it they are data only.
+    if project_config.get("allowImports"):
+        config["allowImports"] = True
     if config_fn:
         config_fn(project_dir, config, app)
     build_dir = project_dir / "build"

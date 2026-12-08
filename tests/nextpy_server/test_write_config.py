@@ -5,9 +5,7 @@ from nextpy_server.build.run import write_config
 
 
 def _written(project_dir: Path) -> dict[str, object]:
-    result: dict[str, object] = json.loads(
-        (project_dir / "build" / "n6k.build.json").read_text()
-    )
+    result: dict[str, object] = json.loads((project_dir / "build" / "n6k.build.json").read_text())
     return result
 
 

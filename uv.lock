@@ -765,10 +765,12 @@ dependencies = [
     { name = "duckdb" },
     { name = "duckdb-virtual-catalog" },
     { name = "fastapi" },
+    { name = "httpx" },
     { name = "mistune" },
     { name = "n6k-duckdb", extra = ["mcp"] },
     { name = "pandas" },
     { name = "pyarrow" },
+    { name = "pyjwt", extra = ["crypto"] },
     { name = "python-dotenv" },
     { name = "uvicorn", extra = ["standard"] },
 ]
@@ -782,7 +784,6 @@ postgres = [
 dev = [
     { name = "black" },
     { name = "flake8" },
-    { name = "httpx" },
     { name = "jsonschema" },
     { name = "mypy" },
     { name = "pandas-stubs" },
@@ -799,11 +800,13 @@ requires-dist = [
     { name = "duckdb", specifier = "==2.0.0" },
     { name = "duckdb-virtual-catalog", specifier = ">=0.2.3" },
     { name = "fastapi", specifier = ">=0.162" },
+    { name = "httpx", specifier = ">=0.28.1" },
     { name = "mistune", specifier = ">=3.4" },
     { name = "n6k-duckdb", extras = ["mcp"], specifier = ">=0.13.5" },
     { name = "pandas", specifier = ">=3.1" },
     { name = "psycopg", extras = ["binary", "pool"], marker = "extra == 'postgres'", specifier = ">=3.3.6" },
     { name = "pyarrow", specifier = ">=26" },
+    { name = "pyjwt", extras = ["crypto"], specifier = ">=2.15.1" },
     { name = "python-dotenv", specifier = ">=1.2" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.54" },
 ]
@@ -813,7 +816,6 @@ provides-extras = ["postgres"]
 dev = [
     { name = "black", specifier = ">=26.10" },
     { name = "flake8", specifier = ">=7.5" },
-    { name = "httpx", specifier = ">=0.28.1" },
     { name = "jsonschema", specifier = ">=4.26.0" },
     { name = "mypy", specifier = ">=2.4" },
     { name = "pandas-stubs", specifier = ">=3.1" },

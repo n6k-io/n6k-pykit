@@ -17,9 +17,10 @@ import duckdb
 import pyarrow as pa
 from fastapi import FastAPI
 from virtual_catalog.bridge import Policy
-from n6k_server.pump import WsReject
+from n6k_server.pump import Authorized, WsReject
 from virtual_catalog.table_functions import TableFunction, register_table_functions
 
+from n6k_app.auth import AuthError
 from n6k_app.connections import ConnectionPool, ConnectionSpec
 from n6k_app.members import Rpc, Source, View
 from n6k_app.session import attach_catalog, create_serving_conn, finalize_serving_conn
@@ -288,13 +289,24 @@ def serving_sessions(databases: dict[str, "Database"], con: duckdb.DuckDBPyConne
 
 
 def serving_authenticator(
-    databases: dict[str, "Database"], sessions: dict[str, Session]
-) -> Callable[..., Awaitable[list[str]]]:
-    """``authenticate`` for an unauthenticated server: any token is accepted and every
-    database is attached under the alias that binds it, the alias a client names in its
-    ``FT_OPEN``. ``sessions`` is the connection's ``{alias: Session}``."""
+    databases: dict[str, "Database"],
+    sessions: dict[str, Session],
+    check: Callable[[str], Awaitable[Any]] | None = None,
+) -> Callable[..., Awaitable[list[str] | Authorized]]:
+    """``authenticate``: every database is attached under the alias that binds it, the
+    alias a client names in its ``FT_OPEN``. ``sessions`` is the connection's
+    ``{alias: Session}``. Without ``check`` any token is accepted; with it, the token must
+    pass ``check`` (else 4401) and its result is the connection's identity."""
 
-    async def authenticate(_ws: Any, con: duckdb.DuckDBPyConnection, _token: str, **_params: str) -> list[str]:
+    async def authenticate(
+        _ws: Any, con: duckdb.DuckDBPyConnection, token: str, **_params: str
+    ) -> list[str] | Authorized:
+        identity = None
+        if check is not None:
+            try:
+                identity = await check(token)
+            except AuthError as exc:
+                raise WsReject(code=4401, reason=str(exc)[:120]) from exc
         try:
             for alias, db in databases.items():
                 await db.attach(con, catalog=alias, session=sessions[alias])
@@ -303,7 +315,9 @@ def serving_authenticator(
         except Exception as exc:
             _log.exception("could not attach %s", sorted(databases))
             raise WsReject(code=1011, reason=str(exc)[:120]) from exc
-        return list(databases)
+        if check is None:
+            return list(databases)
+        return Authorized(list(databases), identity=identity)
 
     return authenticate
 

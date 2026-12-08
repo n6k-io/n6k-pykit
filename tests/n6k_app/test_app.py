@@ -102,7 +102,7 @@ def test_attach_raises_for_failed_database() -> None:
     db = _bridged_to_dead_db()
     db.start()
 
-    async def authenticate() -> list[str]:
+    async def authenticate() -> object:
         con = await open_serving_conn({"bad": db})
         try:
             return await serving_authenticator({"bad": db}, serving_sessions({"bad": db}, con))(None, con, "")

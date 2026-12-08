@@ -1,7 +1,7 @@
 """Serve a set of databases and actions on one connection, whatever carries it."""
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from n6k_server.pump import WebSocketLike, serve_and_close_connection
 from virtual_catalog.provider import release_providers
@@ -23,10 +23,12 @@ async def serve_databases(
     actions: list[Action],
     render: Render | None = None,
     show: Show | None = None,
+    check: Callable[[str], Awaitable[Any]] | None = None,
 ) -> None:
     """Serve until the peer leaves: binary frames reach ``databases`` by the alias a
     client names in its ``FT_OPEN``; text frames are JSON-RPC/MCP for ``actions``
-    (and ``render``, ``show_page``). A setup failure closes ``transport`` with 1011."""
+    (and ``render``, ``show_page``). ``check`` vets the HELLO token and returns the
+    connection's identity. A setup failure closes ``transport`` with 1011."""
     try:
         con = await open_serving_conn(databases)
     except Exception as exc:  # a failed upstream must reach the client, not hang it
@@ -47,7 +49,7 @@ async def serve_databases(
     await serve_and_close_connection(
         transport,
         con,
-        serving_authenticator(databases, sessions),
+        serving_authenticator(databases, sessions, check),
         {},
         text_app=text_app,
         on_close=release_providers,

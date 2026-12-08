@@ -20,6 +20,7 @@ from fastapi import FastAPI, WebSocket
 from nextpy_server.discover import PAGE_EXTENSIONS
 
 from n6k_app.actions import page_actions
+from n6k_app.auth import Auth
 from n6k_app.database import Database
 from n6k_app.frontend import Page
 from n6k_app.serve import serve_databases
@@ -178,7 +179,9 @@ def register_page_mux_ws(app: FastAPI) -> None:
 
         render = functools.partial(render_tree, slug) if has_page else None
         show = functools.partial(show_page, slug, source) if source is not None else None
-        await serve_databases(ws, slug, page_dbs, actions, render, show)
+        auth: Auth | None = getattr(app.state, "n6k_auth", None)
+        check = None if auth is None else auth.hello_check(ws)
+        await serve_databases(ws, slug, page_dbs, actions, render, show, check=check)
 
     @app.websocket("/{slug:path}/ws")
     async def page_ws(ws: WebSocket, slug: str) -> None:

@@ -41,19 +41,3 @@ jobs:
           name: dist
           path: dist/
 
-  tag:
-    needs: ci
-    if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-python@v7
-        with:
-          python-version-file: ".python-version"
-
-      - name: Tag release
-        run: .github/scripts/tag-release.sh
-

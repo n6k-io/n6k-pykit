@@ -1,26 +1,15 @@
 import mimetypes
 import os
+from importlib.resources import files
 from pathlib import Path
+from string import Template
 
 from fastapi import APIRouter, FastAPI
 from starlette.responses import HTMLResponse, Response
 
 DEV_MODE = os.environ.get("N6K_DEV") == "1"
 
-HTML_TEMPLATE = """\
-<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<link rel="stylesheet" href="{asset_prefix}/styles.css">
-</head>
-<body>
-<div id="root"></div>
-<script type="module" src="{script_src}"></script>
-{dev_script}
-</body>
-</html>"""
+HTML_TEMPLATE = Template((files("nextpy_server") / "html" / "page.html").read_text())
 
 BUILD_DIR = Path("build")
 PUBLIC_DIR = BUILD_DIR / "public"
@@ -70,7 +59,7 @@ def wrap_html(asset_prefix: str, script_src: str) -> str:
         from nextpy_server.dev import dev_script as make_dev_script
 
         dev_script = make_dev_script(asset_prefix)
-    return HTML_TEMPLATE.format(asset_prefix=asset_prefix, script_src=script_src, dev_script=dev_script)
+    return HTML_TEMPLATE.substitute(asset_prefix=asset_prefix, script_src=script_src, dev_script=dev_script)
 
 
 def page(app: FastAPI, path: str, snippet: str) -> None:

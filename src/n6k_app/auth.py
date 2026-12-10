@@ -18,6 +18,8 @@ import os
 import secrets
 import time
 from dataclasses import dataclass, field
+from importlib.resources import files
+from string import Template
 from typing import Any, Awaitable, Callable
 from urllib.parse import urlencode, urlsplit
 
@@ -37,18 +39,7 @@ _LOGIN_TTL = 600
 _SCOPES = "openid email profile"
 PROTECTED_RESOURCE_PATH = "/.well-known/oauth-protected-resource"
 _OPEN_PATHS = frozenset({"/login", "/callback", "/logout", PROTECTED_RESOURCE_PATH})
-_LOGIN_PAGE = """\
-<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sign in</title>
-</head>
-<body>
-<a href="{href}">Log in</a>
-</body>
-</html>"""
+_LOGIN_PAGE = Template((files("n6k_app") / "html" / "login.html").read_text())
 
 Claims = dict[str, Any]
 
@@ -301,7 +292,7 @@ class _RequireSession:
         if scope["method"] in ("GET", "HEAD"):
             target = request.url.path + (f"?{request.url.query}" if request.url.query else "")
             href = html.escape(f"/login?{urlencode({'next': target})}")
-            res = HTMLResponse(_LOGIN_PAGE.format(href=href), status_code=401)
+            res = HTMLResponse(_LOGIN_PAGE.substitute(href=href), status_code=401)
         else:
             res = PlainTextResponse("sign-in required", status_code=401)
         await res(scope, receive, send)

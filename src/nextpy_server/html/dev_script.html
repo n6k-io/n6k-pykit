@@ -1,0 +1,11 @@
+<script>
+(function() {
+  var es = new EventSource("$asset_prefix/events");
+  var wasConnected = false;
+  es.addEventListener("reload", function() { location.reload(); });
+  es.onopen = function() {
+    if (wasConnected) { location.reload(); }
+    wasConnected = true;
+  };
+})();
+</script>

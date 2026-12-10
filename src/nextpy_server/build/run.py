@@ -52,27 +52,27 @@ def write_config(
         config["scripts"] = scripts
     if head_tags:
         config["headTags"] = head_tags
-    # `dedup`: packages the JS bundler must collapse to one instance (a linked/
-    # non-hoisted dep would otherwise split a React context).
     from nextpy_server.config import load_config
 
     project_config = load_config(project_dir)
-    dedup = project_config.get("dedup")
-    if dedup:
-        config["dedup"] = dedup
-    # `allowImports`: .mdx pages may `import` modules; without it they are data only.
-    if project_config.get("allowImports"):
-        config["allowImports"] = True
+    moved = [key for key in ("dedup", "allowImports") if key in project_config]
+    if moved:
+        raise ValueError(f'n6k.config.json: move {", ".join(moved)} under "build"')
+    build_section: dict[str, Any] = project_config.get("build", {})
     if config_fn:
         config_fn(project_dir, config, app)
+    generated_overlap = sorted(build_section.keys() & config.keys())
+    if generated_overlap:
+        raise ValueError(f'n6k.config.json: "build" cannot set {", ".join(generated_overlap)}; n6k generates it')
     build_dir = project_dir / "build"
     build_dir.mkdir(parents=True, exist_ok=True)
-    (build_dir / "n6k.build.json").write_text(json.dumps(config, indent=2) + "\n")
+    (build_dir / "n6k.build.json").write_text(json.dumps({**build_section, **config}, indent=2) + "\n")
 
 
 def build_css(project_dir: Path, src_dir: Path | str | None = None) -> None:
     if src_dir is None:
         from nextpy_server.config import get_src_dir
+
         src_dir = get_src_dir(project_dir)
 
     public_dir = project_dir / "build" / "public"
@@ -83,8 +83,10 @@ def build_css(project_dir: Path, src_dir: Path | str | None = None) -> None:
         [
             "bunx",
             "@tailwindcss/cli",
-            "-i", css_input,
-            "-o", str((public_dir / "styles.css").relative_to(project_dir)),
+            "-i",
+            css_input,
+            "-o",
+            str((public_dir / "styles.css").relative_to(project_dir)),
         ],
         capture_output=True,
         text=True,

@@ -125,10 +125,11 @@ def test_partial_config_fails(monkeypatch: pytest.MonkeyPatch, env: dict[str, st
         Auth.from_env()
 
 
-def test_pages_redirect_to_login(secured: FastAPI) -> None:
+def test_pages_render_login_button(secured: FastAPI) -> None:
     res = _client(secured).get("/_info?x=1")
-    assert res.status_code == 302
-    assert res.headers["location"] == "/login?next=%2F_info%3Fx%3D1"
+    assert res.status_code == 401
+    assert res.headers["content-type"].startswith("text/html")
+    assert 'href="/login?next=%2F_info%3Fx%3D1"' in res.text
 
 
 def test_non_get_without_session_is_401(secured: FastAPI) -> None:
@@ -157,7 +158,7 @@ def test_login_round_trip(secured: FastAPI, issuer: FakeIssuer) -> None:
     res = client.get("/logout")
     assert res.status_code == 302
     assert res.headers["location"].startswith(f"{ISSUER}/logout?")
-    assert client.get("/_info").status_code == 302
+    assert client.get("/_info").status_code == 401
 
 
 def test_login_next_must_be_local(secured: FastAPI, issuer: FakeIssuer) -> None:

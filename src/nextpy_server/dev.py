@@ -1,7 +1,9 @@
 import asyncio
 import logging
 import os
+from importlib.resources import files
 from pathlib import Path
+from string import Template
 from typing import AsyncIterator
 
 from fastapi import APIRouter, FastAPI
@@ -13,22 +15,11 @@ logger = logging.getLogger(__name__)
 
 PROJECT_DIR = Path(".")
 
-_DEV_SCRIPT_TEMPLATE = """\
-<script>
-(function() {{
-  var es = new EventSource("{asset_prefix}/events");
-  var wasConnected = false;
-  es.addEventListener("reload", function() {{ location.reload(); }});
-  es.onopen = function() {{
-    if (wasConnected) {{ location.reload(); }}
-    wasConnected = true;
-  }};
-}})();
-</script>"""
+_DEV_SCRIPT_TEMPLATE = Template((files("nextpy_server") / "html" / "dev_script.html").read_text())
 
 
 def dev_script(asset_prefix: str) -> str:
-    return _DEV_SCRIPT_TEMPLATE.format(asset_prefix=asset_prefix)
+    return _DEV_SCRIPT_TEMPLATE.substitute(asset_prefix=asset_prefix)
 
 
 _sse_queues: set[asyncio.Queue[str]] = set()

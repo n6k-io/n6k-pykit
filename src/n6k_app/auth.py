@@ -12,6 +12,7 @@ and present an access token in HELLO.
 
 import base64
 import hashlib
+import html
 import logging
 import os
 import secrets
@@ -23,7 +24,7 @@ from urllib.parse import urlencode, urlsplit
 import httpx
 import jwt
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, RedirectResponse, Response
 from starlette.requests import HTTPConnection
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -36,6 +37,18 @@ _LOGIN_TTL = 600
 _SCOPES = "openid email profile"
 PROTECTED_RESOURCE_PATH = "/.well-known/oauth-protected-resource"
 _OPEN_PATHS = frozenset({"/login", "/callback", "/logout", PROTECTED_RESOURCE_PATH})
+_LOGIN_PAGE = """\
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in</title>
+</head>
+<body>
+<a href="{href}">Log in</a>
+</body>
+</html>"""
 
 Claims = dict[str, Any]
 
@@ -287,7 +300,8 @@ class _RequireSession:
         res: Response
         if scope["method"] in ("GET", "HEAD"):
             target = request.url.path + (f"?{request.url.query}" if request.url.query else "")
-            res = RedirectResponse(f"/login?{urlencode({'next': target})}", status_code=302)
+            href = html.escape(f"/login?{urlencode({'next': target})}")
+            res = HTMLResponse(_LOGIN_PAGE.format(href=href), status_code=401)
         else:
             res = PlainTextResponse("sign-in required", status_code=401)
         await res(scope, receive, send)

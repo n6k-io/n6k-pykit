@@ -3,43 +3,37 @@
 This is the only test that drives the real client path — `n6k_client` loaded into a
 DuckDB connection that dials a live server — so it is what catches a renamed extension
 function or a changed ATTACH type, neither of which mypy or the in-process tests see.
-
-Needs both the client and server extensions, so it self-skips where there is no local
-build.
 """
 
-import socket
 import sys
 from pathlib import Path
 from typing import Iterator
 
-import duckdb
 import pytest
 
 from n6k_app.selftest import attach_url, run_selftest
+from tests.n6k_app.live import free_port
 
 _DATA_PY = """
-import pandas as pd
-import pyarrow as pa
-from n6k_app.database import Database
+from n6k_fusion import PythonDatabase
 
-db = Database()
+db = PythonDatabase()
 
 
-@db.data(primary_keys=("id",))
-def items() -> pd.DataFrame:
-    return pd.DataFrame({"id": [1, 2], "title": ["milk", "bread"]})
+@db.table("items", primary_keys=("id",))
+def items():
+    return {"id": [1, 2], "title": ["milk", "bread"]}
 
 
-@db.view()
-def open_items() -> str:
+@db.view("open_items")
+def open_items():
     return "SELECT * FROM items WHERE id > 1"
 
 
-@db.rpc(returns=pa.schema([("id", pa.int64()), ("title", pa.string())]))
-def search(needle: str) -> pd.DataFrame:
-    frame = items()
-    return frame[frame["title"].str.contains(needle)]
+@db.rpc("search", returns={"id": int, "title": str})
+def search(needle: str):
+    found = [(i, t) for i, t in zip(items()["id"], items()["title"]) if needle in t]
+    return {"id": [i for i, _ in found], "title": [t for _, t in found]}
 """
 
 _PAGE_PY = """
@@ -52,34 +46,6 @@ title = "Home"
 def home(c: Components):
     pass
 """
-
-
-def _extensions_loadable() -> bool:
-    from n6k_server.extension import load_n6k, load_n6k_server
-    from virtual_catalog.extension import load_vcatprovider
-
-    try:
-        con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
-        con.load_extension("httpfs")
-        load_n6k(con)
-        load_vcatprovider(con)
-        load_n6k_server(con)
-        con.close()
-    except Exception:
-        return False
-    return True
-
-
-pytestmark = pytest.mark.skipif(
-    not _extensions_loadable(),
-    reason="n6k_client/virtual_catalog/n6k_server could not be loaded; set N6K_EXTENSION_DIR to a local build",
-)
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 @pytest.fixture
@@ -107,7 +73,7 @@ def _run(app_dir: Path, **kwargs: object) -> int:
         app_dir,
         app_dir.parent,
         "127.0.0.1",
-        _free_port(),
+        free_port(),
         kwargs.pop("only", ()),  # type: ignore[arg-type]
         bool(kwargs.pop("verbose", False)),
     )
@@ -168,9 +134,9 @@ def test_unknown_page_is_rejected(app_dir: Path) -> None:
 def test_rpc_signature_and_named_args_reach_the_client(app_dir: Path, capsys: pytest.CaptureFixture[str]) -> None:
     (app_dir / "reports" / "data.py").write_text(_DATA_PY + """
 
-@db.rpc(returns=pa.schema([("a", pa.string()), ("b", pa.int64())]))
-def f(a: str, b: int = 1) -> pd.DataFrame:
-    return pd.DataFrame({"a": [a], "b": [b]})
+@db.rpc("f", returns={"a": str, "b": int})
+def f(a: str, b: int = 1):
+    return {"a": [a], "b": [b]}
 """)
     (app_dir / "reports" / "page.test").write_text(
         "query II\nSELECT parameters, parameter_types FROM duckdb_functions() "

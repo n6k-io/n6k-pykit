@@ -15,13 +15,9 @@ from starlette.testclient import TestClient
 from n6k_protocol.engine import pack_frame, unpack_frame
 from n6k_protocol.protocol import FT_HELLO, FT_HELLO_ACK, FT_OPEN, FT_OPEN_ACK, N6K_PROTOCOL_VERSION
 from n6k_app import socket_app
-from n6k_server.ws_relay import build_relay_app
-from tests.n6k_app.test_socket_app import _TWO_DB_FILE, _extensions_loadable
-
-pytestmark = pytest.mark.skipif(
-    not _extensions_loadable(),
-    reason="virtual_catalog/n6k_server could not be loaded; set N6K_EXTENSION_DIR to a local build",
-)
+from n6k_app.ws_relay import build_relay_app
+from tests.n6k_app.live import rows, running
+from tests.n6k_app.test_socket_app import _TWO_DB_FILE
 
 
 @pytest.fixture
@@ -60,7 +56,12 @@ def test_concurrent_websockets_each_get_their_own_worker_connection(worker_socke
             assert unpack_frame(b.receive_bytes())[0]["t"] == FT_OPEN_ACK
 
             b.send_text(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "order_count"}))
-            assert json.loads(b.receive_text()) == {"jsonrpc": "2.0", "id": 1, "result": [3, "sales"]}
+            assert json.loads(b.receive_text()) == {"jsonrpc": "2.0", "id": 1, "result": [3, 1]}
+
+
+def test_a_client_reads_rows_through_it(worker_socket: str) -> None:
+    with running(build_relay_app(worker_socket)) as at:
+        assert rows(at, "sales", "SELECT * FROM sales.orders ORDER BY id") == [(1,), (2,), (3,)]
 
 
 def test_an_unreachable_worker_closes_the_websocket() -> None:

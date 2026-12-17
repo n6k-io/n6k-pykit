@@ -1,11 +1,7 @@
 # `n6k database` with actions
 
 `shop.py` defines one database (`sales`, table `orders`) and two actions: `order_count` and `items_after`.
-Run everything from `server/`, with the local driver build:
-
-```sh
-export N6K_EXTENSION_DIR=/path/to/duckdb-n6k-protocol/build/release/extension
-```
+Run everything from the root of this repo. `call.py` needs the `n6k[kernel]` extra, which `uv sync` installs here.
 
 ## HTTP
 
@@ -20,8 +16,9 @@ uv run python examples/database-actions/call.py ws://127.0.0.1:7833/ws tools/lis
 ```
 
 ```sh
-/path/to/duckdb-n6k-protocol/build/release/duckdb -unsigned -c "
-LOAD '$N6K_EXTENSION_DIR/n6k_client/n6k_client.duckdb_extension';
+duckdb -unsigned -c "
+INSTALL n6k_client FROM 'https://n6k-duckdb.t3.tigrisfiles.io';
+LOAD n6k_client;
 ATTACH 'n6k://127.0.0.1:7833' AS x (TYPE n6k, catalog 'sales');
 SELECT * FROM x.main.orders;"
 ```

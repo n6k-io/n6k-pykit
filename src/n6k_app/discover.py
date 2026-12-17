@@ -2,8 +2,8 @@
 
 Wraps ``nextpy_server.discover`` to add data-layer loading. A ``data.py`` is
 imported under its dotted namespace name (``<app_pkg>.<slug>.data``) so it is the
-SAME module the page reaches via ``from .data import simulate`` — one ``Database``
-instance backs both the served catalog and the members the page imports. Importing
+SAME module the page reaches via ``from .data import simulate`` — one database
+backs both the served catalog and the tables the page imports. Importing
 is the whole registration step; instances have no URL, so callers re-read the
 module to resolve a catalog by variable name.
 """
@@ -17,10 +17,13 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI
+from n6k_fusion import Provider
 
 from n6k_app.actions import Action, page_actions
 from n6k_app.app import create_app
-from n6k_app.database import Database, page_databases
+from n6k_app.build.typegen import generate_types
+from n6k_app.database import databases_in
+from n6k_app.page_ws import open_all
 from nextpy_server.discover import _find_data_files, _import_module, _slug_for_data_file
 from nextpy_server.discover import discover_app as _base_discover_app
 
@@ -55,11 +58,11 @@ def _import_dotted(mod_name: str, src_dir: str) -> Any:
             sys.path.remove(src_dir)
 
 
-def load_database_file(py_file: str | Path) -> tuple[dict[str, Database], list[Action]]:
+def load_database_file(py_file: str | Path) -> tuple[dict[str, Provider], list[Action]]:
     """Import ``py_file`` alone and return the databases and actions it binds.
 
-    No directory walk, no pages. A Database has no URL, so the module's variable
-    names are its aliases. Raises ``ValueError`` if the file binds no database.
+    No directory walk, no pages. The module's variable names are what they are served
+    as. Raises ``ValueError`` if the file binds no database.
     """
     py_file = Path(py_file).resolve()
     if not py_file.is_file():
@@ -70,9 +73,9 @@ def load_database_file(py_file: str | Path) -> tuple[dict[str, Database], list[A
         del sys.modules[key]
 
     module = _import_module(py_file, py_file.parent)
-    databases = page_databases(module)
+    databases = databases_in(module)
     if not databases:
-        raise ValueError(f"{py_file.name} defines no Database")
+        raise ValueError(f"{py_file.name} defines no database")
     logger.info(f"Loaded {py_file.name}")
     return databases, page_actions(module)
 
@@ -95,6 +98,7 @@ def discover_app(app_dir: str | Path, *, eager: bool | None = None) -> FastAPI:
         app_path = Path(app_dir).resolve()
 
         app.state._n6k_page_meta = _extract_page_meta(app, app_path)
+        app.state._n6k_startup = open_all
         return app
 
     # The walk registers routes and sets what the build needs, but imports no user module.
@@ -106,6 +110,7 @@ def discover_app(app_dir: str | Path, *, eager: bool | None = None) -> FastAPI:
     app.state._n6k_loaded_slugs = set()
     app.state._n6k_ensure_loaded = ensure_slug_loaded
     app.state._n6k_prepare_manifest = prepare_manifest
+    app.state._n6k_write_types = generate_types
     return app
 
 
@@ -117,8 +122,8 @@ _import_lock = asyncio.Lock()
 def _import_once(mod_name: str, src_dir: str) -> Any:
     """Import a module by dotted name if not already imported, with ``src_dir`` on
     ``sys.path``. Unlike ``_import_dotted`` this does NOT pop a cached copy — the data
-    module is imported once per process so its ``Database`` instances (and their open
-    connection pools) persist across page websockets."""
+    module is imported once per process so its databases (and their open connection
+    pools) persist across page websockets."""
     added = src_dir not in sys.path
     if added:
         sys.path.insert(0, src_dir)
@@ -204,7 +209,7 @@ def _extract_page_meta(app: FastAPI, app_dir: Path) -> dict[str, dict[str, Any]]
 
 def _load_data_file(app: FastAPI, data_file: Path, app_dir: Path) -> None:
     """Not a throwaway ``_n6k_*`` name, so the page's ``from .data import …`` reuses
-    this module and a member resolves its catalog alias by identity at render time.
+    this module and ``ref()`` finds its database by identity at render time.
     """
     slug = _slug_for_data_file(data_file, app_dir)
     src_dir, app_pkg = _src_dir_and_pkg(app_dir)

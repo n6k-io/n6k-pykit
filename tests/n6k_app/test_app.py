@@ -1,34 +1,15 @@
-"""Smoke tests for create_app's native-protocol wiring and the RPC adapter; the
-framed WS protocol itself is covered by the driver's suite.
+"""Smoke tests for create_app's native-protocol wiring; the framed WS protocol itself is
+covered by fusion's suite.
 """
 
-import asyncio
-
-import pandas as pd
-import pyarrow as pa
 import pytest
 from fastapi.testclient import TestClient
 from starlette.routing import WebSocketRoute
 
-from n6k_app import Database, PostgresDatabase, create_app, policy
-from n6k_app.database import catalog_name_error, open_serving_conn, serving_authenticator, serving_sessions
-from n6k_server.pump import WsReject
-from tests.n6k_app.sql_rpc import query, serve, signature
+from n6k_fusion import PythonDatabase
 
-# A localhost port with nothing listening: the bridge's reachability check fails
-# fast (connection refused) instead of blocking on a timeout.
-_DEAD_PORT = 59999
-
-
-def _bridged_to_dead_db() -> Database:
-    """A PostgresDatabase whose upstream can never connect."""
-    return PostgresDatabase(
-        host="127.0.0.1",
-        port=_DEAD_PORT,
-        database="nope",
-        user="nobody",
-        policies=[policy("public.whatever", "select", "true")],
-    )
+from n6k_app import create_app
+from n6k_app.serve import MEMORY_LIMIT_ENV, build_server
 
 
 def test_websocket_routes_are_page_scoped() -> None:
@@ -51,64 +32,14 @@ def test_data_ws_completes_the_handshake(path: str) -> None:
 
 @pytest.mark.parametrize("name", ["main", "memory", "temp", "system"])
 def test_reserved_catalog_names_are_rejected(name: str) -> None:
-    # DuckDB refuses to ATTACH under these aliases, so a database bound under one is
-    # rejected before attaching rather than failing mid-ATTACH.
-    assert "reserved by DuckDB" in (catalog_name_error(name) or "")
+    # DuckDB refuses to ATTACH under these aliases.
+    with pytest.raises(ValueError, match="reserved by DuckDB"):
+        build_server({name: PythonDatabase()})
 
 
-async def test_table_functions_bind_parent_table_and_args() -> None:
-    db = Database()
-
-    @db.data("nums")
-    def nums() -> pd.DataFrame:
-        return pd.DataFrame({"id": [1, 2, 3]})
-
-    @nums.rpc(returns=pa.schema([("id", pa.int64())]))
-    def top(df: pd.DataFrame, limit: int = 1) -> pd.DataFrame:
-        return df.head(limit)
-
-    con = await serve(db.table_functions())
-    assert signature(con, "top") == (["limit"], ["BIGINT"])
-    assert await query(con, "SELECT id FROM db.top(2) ORDER BY id") == [(1,), (2,)]
-    assert await query(con, "SELECT id FROM db.top()") == [(1,)]
-
-
-def test_start_records_connection_failure_instead_of_raising() -> None:
-    # Otherwise a single broken page takes down the whole app at boot.
-    db = _bridged_to_dead_db()
-
-    db.start()  # must not raise
-
-    assert db._start_error is not None
-    msg = str(db._connection_unavailable_error())
-    assert "could not open its external connection" in msg
-    assert "Traceback" in msg
-
-
-def test_start_failure_is_isolated_to_its_own_database() -> None:
-    good = Database()
-    good.data("t")(lambda: pd.DataFrame({"id": [1]}))
-    bad = _bridged_to_dead_db()
-
-    good.start()
-    bad.start()
-
-    assert good._start_error is None
-    assert bad._start_error is not None
-
-
-def test_attach_raises_for_failed_database() -> None:
-    # Surfaces per session as a connection error, not silently as an empty catalog.
-    db = _bridged_to_dead_db()
-    db.start()
-
-    async def authenticate() -> object:
-        con = await open_serving_conn({"bad": db})
-        try:
-            return await serving_authenticator({"bad": db}, serving_sessions({"bad": db}, con))(None, con, "")
-        finally:
-            con.close()
-
-    with pytest.raises(WsReject, match="could not open its external connection") as rejected:
-        asyncio.run(authenticate())
-    assert rejected.value.code == 1011
+async def test_memory_limit_is_read_in_megabytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(MEMORY_LIMIT_ENV, "0")
+    with pytest.raises(ValueError, match="memory limit"):
+        build_server({})
+    monkeypatch.setenv(MEMORY_LIMIT_ENV, "64")
+    await build_server({"db": PythonDatabase()}).finalize()

@@ -8,11 +8,8 @@ dependencies = [
     "click>=8.5",
     "fastapi>=0.162",
     "uvicorn[standard]>=0.54",
-    "pyarrow>=26",
-    "pandas>=3.1",
-    "duckdb==2.0.0",
-    "n6k-duckdb[mcp]>=0.13.5",
-    "duckdb-virtual-catalog>=0.2.3",
+    "n6k-fusion>=0.0.1",
+    "mcp>=2.3,<3",
     "python-dotenv>=1.2",
     "mistune>=3.4",
     "pyjwt[crypto]>=2.15.1",
@@ -20,21 +17,27 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# A real psycopg Connection injected into an @rpc (see database.py / connections.py).
-# Optional: the DuckDB postgres bridge needs no driver; only raw-Connection rpcs do.
-postgres = ["psycopg[binary,pool]>=3.3.6"]
+# `n6k kernel` still serves with DuckDB.
+kernel = [
+    "n6k-duckdb>=0.13.5",
+    "duckdb==2.0.0",
+    "duckdb-virtual-catalog>=0.2.3",
+    "pyarrow>=26",
+    "pandas>=3.1",
+]
+selftest = ["duckdb==2.0.0"]
 
 [project.scripts]
 n6k = "n6k_app.cli:cli"
 
 [dependency-groups]
 dev = [
+    "n6k[kernel,selftest]",
     "black>=26.10",
     "flake8>=7.5",
     "mypy>=2.4",
     "pandas-stubs>=3.1",
     "pyarrow-stubs>=20.0.0.20260819",
-    "psycopg[binary,pool]>=3.3.6",
     "pytest>=9.2",
     "pytest-asyncio>=1.4",
     "jsonschema>=4.26.0",
@@ -42,8 +45,7 @@ dev = [
 ]
 
 [tool.uv.sources]
-#n6k-duckdb = { path = "../duckdb-n6k-protocol/packages/python", editable = true }
-#duckdb-virtual-catalog = { path = "../duckdb-virtual-catalog/python-virtual-catalog", editable = true }
+n6k-fusion = { path = "../n6k-fusion", editable = true }
 
 [build-system]
 requires = ["hatchling>=1.33"]
@@ -66,10 +68,4 @@ target-version = ["py314"]
 asyncio_mode = "auto"
 # The suite lives in tests/; scratch/ holds throwaway experiments, not tests.
 testpaths = ["tests"]
-markers = [
-    "no_broken: build the test app dir without the deliberately-broken page",
-    "exclude_postgres: skip this test on the postgres upstream",
-    "exclude_mysql: skip this test on the mysql upstream",
-    "xfail_postgres: strict xfail on the postgres upstream",
-    "xfail_mysql: strict xfail on the mysql upstream",
-]
+markers = ["no_broken: build the test app dir without the deliberately-broken page"]

@@ -1,25 +1,23 @@
-from typing import Annotated
+from n6k_app import action
+from n6k_fusion import PythonDatabase, session
 
-import pandas as pd
-
-from n6k_app import Database, Session, action
-
-sales = Database()
+sales = PythonDatabase()
 
 
-@sales.data()
-def orders() -> pd.DataFrame:
-    return pd.DataFrame({"id": [1, 2, 3, 4], "item": ["apple", "pear", "plum", "fig"]})
+@sales.table("orders")
+def orders() -> dict[str, list]:
+    return {"id": [1, 2, 3, 4], "item": ["apple", "pear", "plum", "fig"]}
 
 
 @action
-def order_count(session: Annotated[Session, sales]) -> dict[str, object]:
-    """Number of orders, and the catalog the call was served under."""
-    return {"count": len(orders()), "catalog": session.catalog}
+def order_count() -> dict[str, object]:
+    """Number of orders, and how often this connection has asked."""
+    session()["asked"] = session().get("asked", 0) + 1
+    return {"count": len(orders()["id"]), "asked": session()["asked"]}
 
 
 @action
-def items_after(min_id: int) -> list[str]:
+def items_after(min_id: int) -> list:
     """Items of the orders whose id is above min_id."""
-    df = orders()
-    return list(df[df["id"] > min_id]["item"])
+    rows = orders()
+    return [item for id, item in zip(rows["id"], rows["item"]) if id > min_id]

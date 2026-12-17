@@ -21,14 +21,17 @@ from typing import IO, Iterator
 
 import click
 import duckdb
-from n6k_server.extension import load_n6k
+from n6k_fusion import Provider
+from n6k_fusion.provider import Description
 
-from n6k_app.database import Database
 from n6k_app.sqltest import CheckResult, SqlTestError, parse, run
 
 TEST_FILENAME = "page.test"
 _SPAWN_TIMEOUT = 30.0
 _ROOT_SLUG = "index"
+
+_EXTENSION_DIR_ENV = "N6K_EXTENSION_DIR"
+_EXTENSION_REPO = "https://n6k-duckdb.t3.tigrisfiles.io"
 
 OK = "ok"
 FAIL = "fail"
@@ -171,6 +174,21 @@ class _Server:
             self._log.close()
 
 
+def _load_client_extension(con: duckdb.DuckDBPyConnection) -> None:
+    """``ATTACH 'n6k://…'``: a local build from ``$N6K_EXTENSION_DIR`` if there is one, else the published one."""
+    name = "n6k_client"
+    if directory := os.environ.get(_EXTENSION_DIR_ENV):
+        local = Path(directory, name, f"{name}.duckdb_extension")
+        if local.exists():
+            con.load_extension(str(local))
+            return
+    try:
+        con.install_extension(name, repository_url=_EXTENSION_REPO)
+    except duckdb.Error:
+        pass  # already installed, from elsewhere or offline: the load below is the real check
+    con.load_extension(name)
+
+
 def client_connection() -> duckdb.DuckDBPyConnection:
     """A DuckDB connection able to ``ATTACH 'n6k://…'``, exactly as a client would."""
     con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
@@ -179,7 +197,7 @@ def client_connection() -> duckdb.DuckDBPyConnection:
     except duckdb.Error:
         pass  # already installed, or offline with a cached copy — the load below is the real check
     con.load_extension("httpfs")  # the n6k client's HTTP transport depends on it
-    load_n6k(con)
+    _load_client_extension(con)
     return con
 
 
@@ -190,17 +208,12 @@ def attach_url(host: str, port: int, slug: str) -> str:
     return base if slug == _ROOT_SLUG else f"{base}/{slug}"
 
 
-def _members(db: Database) -> Iterator[tuple[str, str, str]]:
-    """``(name, schema, kind)`` for every queryable member, in report order.
-
-    Derives carry a parent but live in the same registry as sources, so both come out of
-    ``table_specs()``.
-    """
-    registry = db.table_registry
-    for name, spec in sorted(registry.table_specs().items()):
-        yield name, spec.schema, "derive" if spec.parent is not None else "table"
-    for name, view in sorted(registry.view_specs().items()):
-        yield name, view.schema, "view"
+def _members(described: Description) -> Iterator[tuple[str, str, str]]:
+    """``(name, schema, kind)`` for every queryable member, in report order."""
+    for kind, relations in (("table", described.tables), ("view", described.views)):
+        for relation in sorted(relations):
+            schema, _, name = relation.partition(".")
+            yield name, schema, kind
 
 
 def _sweep_member(con: duckdb.DuckDBPyConnection, alias: str, schema: str, name: str, kind: str) -> Check:
@@ -225,9 +238,14 @@ def _sweep_member(con: duckdb.DuckDBPyConnection, alias: str, schema: str, name:
     return Check(label, OK, kind, note=f"{len(rows)} row, {columns} cols")
 
 
-def _sweep_catalog(con: duckdb.DuckDBPyConnection, alias: str, db: Database, url: str) -> CatalogResult:
+def _sweep_catalog(con: duckdb.DuckDBPyConnection, alias: str, db: Provider, url: str) -> CatalogResult:
     result = CatalogResult(alias=alias, url=url)
-    members = list(_members(db))
+    try:
+        described = db.describe()
+    except Exception as exc:
+        result.attach_error = f"{type(exc).__name__}: {exc}"
+        return result
+    members = list(_members(described))
     try:
         con.execute(f"ATTACH {_literal(url)} AS {_quote(alias)} (TYPE n6k)")
     except Exception as exc:
@@ -237,7 +255,7 @@ def _sweep_catalog(con: duckdb.DuckDBPyConnection, alias: str, db: Database, url
 
     for name, schema, kind in members:
         result.members.append(_sweep_member(con, alias, schema, name, kind))
-    result.untested_rpcs = sorted(db.table_registry._rpcs)
+    result.untested_rpcs = sorted(name.removeprefix("main.") for name in described.rpcs)
     return result
 
 
@@ -254,7 +272,7 @@ def _as_check(result: CheckResult) -> Check:
     )
 
 
-def _run_page(app_dir: Path, host: str, port: int, slug: str, catalogs: dict[str, Database]) -> PageResult:
+def _run_page(app_dir: Path, host: str, port: int, slug: str, catalogs: dict[str, Provider]) -> PageResult:
     page = PageResult(slug=slug)
     url = attach_url(host, port, slug)
     con = client_connection()

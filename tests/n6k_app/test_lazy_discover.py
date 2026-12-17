@@ -16,7 +16,9 @@ from n6k_app.discover import discover_app, ensure_slug_loaded, prepare_manifest
 def _write_app(app_dir: Path, *, broken: bool) -> None:
     app_dir.mkdir(parents=True)
     (app_dir / "data.py").write_text(
-        "from n6k_app import Database, action\n\ndb = Database()\n\n\n@action\ndef ping():\n    return {'ok': True}\n"
+        "from n6k_app import action\n"
+        "from n6k_fusion import PythonDatabase\n\ndb = PythonDatabase()\n\n\n"
+        "@action\ndef ping():\n    return {'ok': True}\n"
     )
     (app_dir / "page.py").write_text(
         "from n6k_app.frontend import Components, page\n\ntitle = 'Home'\n\n\n"

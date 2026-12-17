@@ -23,6 +23,29 @@ def _load_dotenv() -> None:
         load_dotenv(env_path)
 
 
+def _require(extra: str, *modules: str) -> None:
+    from importlib.util import find_spec
+
+    if missing := [module for module in modules if find_spec(module) is None]:
+        raise click.ClickException(f"{', '.join(missing)} not installed: this needs 'n6k[{extra}]'")
+
+
+def _limit_memory(megabytes: int | None) -> None:
+    import os
+
+    from n6k_app.serve import MEMORY_LIMIT_ENV
+
+    if megabytes is not None:
+        os.environ[MEMORY_LIMIT_ENV] = str(megabytes)
+
+
+_memory_limit = click.option(
+    "--memory-limit",
+    type=click.IntRange(min=1),
+    help="MB that queries may use, for each data.py. [default: 1024]",
+)
+
+
 @click.group()
 @click.option("--debug", is_flag=True, help="Enable debug logging.")
 def cli(debug: bool) -> None:
@@ -200,10 +223,9 @@ def inspect_render(slug: str, state: str) -> None:
 @inspect.command("db")
 @click.argument("slug")
 def inspect_db(slug: str) -> None:
-    """Show a page's database members and how a page() reaches each one.
+    """Show what is in a page's databases. Opens them.
 
-    For every source/view/rpc, prints its kind and both data paths: the client-side
-    `.ref()` query and the server-side call that returns rows.
+    For every table, view and rpc, prints its columns or parameters.
     """
     import logging
 
@@ -218,15 +240,17 @@ def inspect_db(slug: str) -> None:
         raise click.ClickException(f"No database found for page {slug!r}. Try `n6k inspect stat` to list pages.")
 
     for var, db in dbs.items():
-        click.echo(f"\n{var}  (catalog={var!r}, url=/{slug}/{var})")
-        reg = db.table_registry
-        for name in sorted(reg.table_specs()):
-            click.echo(f"  source  {name:<20}  {var}.{name}.ref()   |  {var}.{name}() -> DataFrame")
-        for name in sorted(reg.view_specs()):
-            click.echo(f"  view    {name:<20}  {var}.{name}.ref()   |  (SQL view — query only)")
-        for name, spec in sorted(reg._rpcs.items()):
-            args = ", ".join(spec.scalar_params)
-            click.echo(f"  rpc     {name:<20}  {var}.{name}.ref({args})   |  {var}.{name}({args}) -> rows")
+        click.echo(f"\n{var}")
+        try:
+            described = db.describe()
+        except Exception as exc:
+            click.echo(f"  could not be opened: {exc}")
+            continue
+        for kind, relations in (("table", described.tables), ("view", described.views)):
+            for name, columns in sorted(relations.items()):
+                click.echo(f"  {kind:<6}  {name:<24}  {', '.join(f'{c} {t}' for c, t in columns.items())}")
+        for name, params in sorted(described.rpcs.items()):
+            click.echo(f"  rpc     {name:<24}  ({', '.join(params)})")
 
 
 @cli.command()
@@ -243,6 +267,7 @@ def selftest(host: str, port: int, pages: tuple[str, ...], verbose: bool) -> Non
     """
     import logging
 
+    _require("selftest", "duckdb")
     from n6k_app.selftest import run_selftest
 
     # create_app() calls setup_logging() at INFO, so setting a level beforehand does not hold.
@@ -299,18 +324,20 @@ def dev(host: str, port: int, log_level: str) -> None:
 @click.option("--host", default="0.0.0.0", help="Bind host.")
 @click.option("--port", default=PORT, type=int, help="Bind port.")
 @click.option("--workers", default=1, type=int, help="Number of worker processes.")
+@_memory_limit
 @click.option(
     "--log-level",
     default="info",
     type=click.Choice(["debug", "info", "warning", "error", "critical"]),
     help="Log level.",
 )
-def serve(host: str, port: int, workers: int, log_level: str) -> None:
+def serve(host: str, port: int, workers: int, memory_limit: int | None, log_level: str) -> None:
     """Start uvicorn for production (no build, no reload)."""
     import os
     import uvicorn
 
     setup_logging(log_level)
+    _limit_memory(memory_limit)
     click.echo("Starting server...")
 
     src_dir = str(SRC_DIR.resolve())
@@ -341,13 +368,22 @@ def serve(host: str, port: int, workers: int, log_level: str) -> None:
     show_envvar=True,
     help="Listen on this Unix socket path instead of HTTP.",
 )
+@_memory_limit
 @click.option(
     "--log-level",
     default="info",
     type=click.Choice(["debug", "info", "warning", "error", "critical"]),
     help="Log level.",
 )
-def database(pyfile: str, host: str, port: int, reload: bool, listen_path: str | None, log_level: str) -> None:
+def database(
+    pyfile: str,
+    host: str,
+    port: int,
+    reload: bool,
+    listen_path: str | None,
+    memory_limit: int | None,
+    log_level: str,
+) -> None:
     """Run a single Python file as a database server (no frontend).
 
     Every database the file defines is served; a client selects one by the
@@ -362,6 +398,7 @@ def database(pyfile: str, host: str, port: int, reload: bool, listen_path: str |
 
     setup_logging(log_level)
 
+    _limit_memory(memory_limit)
     py_path = Path(pyfile).resolve()
     if not py_path.is_file():
         raise click.ClickException(f"File not found: {pyfile}")
@@ -437,6 +474,7 @@ def kernel(listen_path: str, catalog: str, log_level: str) -> None:
     if not catalog.isidentifier():
         raise click.ClickException(f"--catalog {catalog!r} is not a valid identifier")
 
+    _require("kernel", "n6k_server", "virtual_catalog", "duckdb", "pyarrow")
     from n6k_app.kernel.socket_kernel import run_kernel_listen
 
     setup_logging(log_level)
@@ -463,7 +501,7 @@ def ws(socket: str, host: str, port: int, log_level: str) -> None:
     `ATTACH 'n6k://<host>:<port>' AS x (TYPE n6k);`. Each WebSocket gets its own
     connection to the socket.
     """
-    from n6k_server.ws_relay import run_relay
+    from n6k_app.ws_relay import run_relay
 
     setup_logging(log_level)
     click.echo(f"Relaying ws://{host}:{port}/ws ⇄ unix:{socket}")

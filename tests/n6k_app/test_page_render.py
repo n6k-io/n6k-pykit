@@ -1,18 +1,7 @@
-import pandas as pd
 import pytest
-from n6k_app import Database
+from n6k_fusion import PythonDatabase
+
 from n6k_app.frontend import Components, page
-
-
-@pytest.fixture
-def db() -> Database:
-    database = Database()
-
-    @database.data()
-    def items() -> pd.DataFrame:
-        return pd.DataFrame({"id": [1]})
-
-    return database
 
 
 def test_components_is_injected_and_builds_the_tree() -> None:
@@ -32,31 +21,37 @@ def test_a_page_may_take_nothing() -> None:
     assert bare.render({})["children"] == []
 
 
-def test_members_resolve_against_the_rendering_page_catalogs(db: Database) -> None:
-    @db.data("rows")
-    def rows() -> pd.DataFrame:
-        return pd.DataFrame({"id": [1]})
+def _rows() -> dict[str, list[int]]:
+    return {"id": [1]}
+
+
+def test_a_ref_names_the_database_as_the_rendering_page_does() -> None:
+    db = PythonDatabase()
+    rows = db.table("rows", _rows)
 
     @page
     def home(c: Components) -> None:
-        c.Table(data=rows.table)
+        c.Table(query=rows.ref())
+        c.Metric(query=f"SELECT count(*) FROM ({rows.ref()})")
+        c.Select(query=rows.ref(), key="k")
 
-    tree = home.render({}, {"sales": db})
-    assert tree["children"][0]["props"]["data"] == "sales.rows"
+    for name in ("sales", "other"):
+        sql = f'SELECT * FROM "{name}"."main"."rows"'
+        given = [child["props"]["query"] for child in home.render({}, {name: db})["children"]]
+        assert given == [sql, f"SELECT count(*) FROM ({sql})", sql]
 
 
-def test_the_binding_does_not_outlive_the_render(db: Database) -> None:
-    @db.data("rows")
-    def rows() -> pd.DataFrame:
-        return pd.DataFrame({"id": [1]})
+def test_a_ref_to_a_database_the_page_does_not_serve_is_an_error() -> None:
+    rows = PythonDatabase().table("rows", _rows)
 
     @page
     def home(c: Components) -> None:
-        c.h1("hi")
+        c.Table(query=rows.ref())
 
-    home.render({}, {"sales": db})
-    with pytest.raises(RuntimeError, match="only exists while a page renders"):
-        rows.table
+    with pytest.raises(RuntimeError, match="does not serve its database .it serves: db"):
+        home.render({}, {"db": PythonDatabase()})
+    with pytest.raises(RuntimeError, match="only works inside a page or an action"):
+        rows.ref()
 
 
 def test_an_unknown_parameter_names_the_import_to_use() -> None:
@@ -68,17 +63,19 @@ def test_an_unknown_parameter_names_the_import_to_use() -> None:
         home.render({})
 
 
-def test_a_member_passed_as_a_prop_becomes_its_table_name(db: Database) -> None:
-    @db.data("rows")
-    def rows() -> pd.DataFrame:
-        return pd.DataFrame({"id": [1]})
+def test_a_table_or_view_passed_as_a_prop_becomes_its_name() -> None:
+    db = PythonDatabase()
+    rows = db.table("rows", _rows)
+    monthly = db.table("reporting.monthly", _rows)
+    recent = db.view("recent")(lambda: "SELECT * FROM rows")
 
     @page
     def home(c: Components) -> None:
-        c.Metric(label="n", data=rows, value="count(*)")
+        for data in (rows, monthly, recent):
+            c.Metric(label="n", data=data, value="count(*)")
 
-    tree = home.render({}, {"sales": db})
-    assert tree["children"][0]["props"]["data"] == "sales.rows"
+    children = home.render({}, {"sales": db})["children"]
+    assert [child["props"]["data"] for child in children] == ["sales.rows", "sales.reporting.monthly", "sales.recent"]
 
 
 def test_a_filters_dict_becomes_filter_objects_and_none_drops_a_column() -> None:

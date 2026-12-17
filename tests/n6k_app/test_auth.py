@@ -1,5 +1,6 @@
 """OIDC sign-in for the site and its page sockets, against an in-process fake issuer."""
 
+import json
 import sys
 import time
 from pathlib import Path
@@ -19,7 +20,6 @@ from starlette.websockets import WebSocketDisconnect
 from n6k_app import auth as auth_mod
 from n6k_app.auth import SESSION_COOKIE, Auth
 from n6k_app.discover import discover_app
-from tests.n6k_app.test_text_app import _extensions_loadable
 
 ISSUER = "http://issuer.test/realms/r"
 CLIENT_ID = "pykit-test"
@@ -72,7 +72,10 @@ def app_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.Fix
     pkg = "authapp" + "".join(ch for ch in request.node.name if ch.isalnum())
     path = tmp_path / pkg
     path.mkdir()
-    (path / "data.py").write_text("from n6k_app import Database\n\ndb = Database()\n")
+    (path / "data.py").write_text(
+        "from n6k_app import action\nfrom n6k_fusion import PythonDatabase, context\n\n"
+        "db = PythonDatabase()\n\n\n@action\ndef whoami():\n    return context()\n"
+    )
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("N6K_SRC_DIR", str(tmp_path))
     monkeypatch.setenv("N6K_APP_DIR", str(path))
@@ -195,9 +198,6 @@ def test_protected_resource_metadata(secured: FastAPI) -> None:
     assert res.json() == {"resource": "http://testserver", "authorization_servers": [ISSUER], "client_id": CLIENT_ID}
 
 
-needs_extension = pytest.mark.skipif(not _extensions_loadable(), reason="needs the n6k_server extension")
-
-
 def _hello_frame(token: str) -> bytes:
     return pack_frame(
         {
@@ -209,42 +209,44 @@ def _hello_frame(token: str) -> bytes:
     )
 
 
-def _hello(app: FastAPI, token: str, headers: dict[str, str] | None = None) -> int:
+def _hello(app: FastAPI, token: str, headers: dict[str, str] | None = None) -> dict[str, Any]:
+    """The reply to a HELLO, with the code the socket then closed with, if it was refused, and who
+    the server says we are, if not."""
     with TestClient(app).websocket_connect("/ws", headers=headers or {}) as ws:
         ws.send_bytes(_hello_frame(token))
-        header, _ = unpack_frame(ws.receive_bytes())
+        header = dict(unpack_frame(ws.receive_bytes())[0])
         if header["t"] == FT_HELLO_ACK:
-            ws.send_bytes(_hello_frame(token))
-        with pytest.raises(WebSocketDisconnect):
-            while True:
-                ws.receive_bytes()
-        return int(header["t"])
+            ws.send_text(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "whoami"}))
+            return {**header, "whoami": json.loads(ws.receive_text())["result"]}
+        with pytest.raises(WebSocketDisconnect) as closed:
+            ws.receive_bytes()
+        return {**header, "code": closed.value.code}
 
 
-@needs_extension
 def test_ws_admits_session_cookie(secured: FastAPI) -> None:
     cookie = _auth(secured)._sign({"sub": "u1"}, 60)
-    assert _hello(secured, "", {"cookie": f"{SESSION_COOKIE}={cookie}"}) == FT_HELLO_ACK
+    assert _hello(secured, "", {"cookie": f"{SESSION_COOKIE}={cookie}"})["whoami"]["sub"] == "u1"
 
 
-@needs_extension
 def test_ws_cookie_from_another_origin_is_ignored(secured: FastAPI) -> None:
     cookie = _auth(secured)._sign({"sub": "u1"}, 60)
     headers = {"cookie": f"{SESSION_COOKIE}={cookie}", "origin": "http://evil.test"}
-    assert _hello(secured, "", headers) == FT_HELLO_ERR
+    assert _hello(secured, "", headers)["t"] == FT_HELLO_ERR
 
 
-@needs_extension
 def test_ws_admits_access_token(secured: FastAPI, issuer: FakeIssuer) -> None:
-    assert _hello(secured, issuer.mint()) == FT_HELLO_ACK
+    claims = {"aud": [CLIENT_ID], "realm_access": {"roles": ["x"]}, "admin": True, "nickname": None}
+    who = _hello(secured, issuer.mint(**claims))["whoami"]
+    assert {"sub": "u1", "admin": True, "nickname": None}.items() <= who.items()
+    assert not {"aud", "realm_access"} & who.keys()
 
 
-@needs_extension
 @pytest.mark.parametrize("claims", [{"aud": "someone-else"}, {"iss": "http://other"}, {"ttl": -60}])
 def test_ws_rejects_bad_access_token(secured: FastAPI, issuer: FakeIssuer, claims: dict[str, Any]) -> None:
-    assert _hello(secured, issuer.mint(**claims)) == FT_HELLO_ERR
+    refused = _hello(secured, issuer.mint(**claims))
+    assert (refused["t"], refused["code"]) == (FT_HELLO_ERR, 1008)
+    assert "invalid token" in refused["exception_message"]
 
 
-@needs_extension
 def test_ws_rejects_no_credentials(secured: FastAPI) -> None:
-    assert _hello(secured, "") == FT_HELLO_ERR
+    assert "sign-in required" in _hello(secured, "")["exception_message"]

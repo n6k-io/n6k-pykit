@@ -11,7 +11,7 @@ data by importing the relations its `data.py` declares:
         c.BarChart(query=by_month.ref(year=2015), x="month", y="revenue")
 
 `c` is the only thing a page() takes. Everything else comes in by import, so a
-page's data surface is checkable by an editor — see `n6k_app.members`.
+page's data surface is checkable by an editor.
 
 `page()` runs server-side (plain sync Python); each connection gets its own `c`,
 so there is no shared render state.
@@ -23,13 +23,11 @@ from typing import Any, Callable, overload
 
 import mistune
 
-from n6k_app.database import Database
-from n6k_app.members import Member, Ref, bind_catalogs
+from n6k_fusion import Provider, Table, View, catalogs
 
 __all__ = [
     "Components",
     "Page",
-    "Ref",
     "page",
 ]
 
@@ -44,10 +42,9 @@ def _filters(spec: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _prop(name: str, value: Any) -> Any:
-    if isinstance(value, Ref):
-        return value.sql
-    if isinstance(value, Member):
-        return value.table
+    if isinstance(value, (Table, View)):
+        name = value.name if value.schema == "main" else f"{value.schema}.{value.name}"
+        return f"{value.catalog}.{name}"
     if name == "filters" and isinstance(value, dict):
         return _filters(value)
     return value
@@ -191,9 +188,9 @@ class Page:
         self.func = func
         self.meta = meta
 
-    def render(self, state: dict[str, Any], catalogs: dict[str, "Database"] | None = None) -> dict[str, Any]:
-        # `Components` is the only injectable parameter; members imported from
-        # data.py resolve their catalog alias out of `catalogs`.
+    def render(self, state: dict[str, Any], databases: dict[str, Provider] | None = None) -> dict[str, Any]:
+        # `Components` is the only injectable parameter; what it imports from
+        # data.py finds its catalog in `databases`.
         root = Components(state or {}, [])
         args: dict[str, Any] = {}
         for p in inspect.signature(self.func).parameters.values():
@@ -208,7 +205,7 @@ class Page:
                     f"relation from data.py — `from .data import {p.name}` — and use "
                     f"{p.name}.ref()."
                 )
-        with bind_catalogs(catalogs or {}):
+        with catalogs(databases or {}):
             self.func(**args)
         return {"component": "fragment", "props": {}, "children": root._children}
 

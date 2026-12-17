@@ -101,6 +101,16 @@ async def startup_rebuild(app: FastAPI) -> None:
         broadcast_reload()
 
 
+async def write_types(app: FastAPI) -> None:
+    write = getattr(app.state, "_n6k_write_types", None)
+    if write is None:
+        return
+    try:
+        await asyncio.to_thread(write, PROJECT_DIR, app, app.state._n6k_source_dir)
+    except Exception:
+        logger.exception("could not write the types of this app's tables")
+
+
 async def start_watcher() -> None:
     from watchfiles import awatch
 
@@ -145,9 +155,9 @@ async def start_watcher() -> None:
     try:
         async for changes in awatch(*watch_paths):
             # .py is uvicorn's; .pyi stubs are written into the watched app dir by
-            # every rebuild, so watching them would loop.
+            # every rebuild, so watching them would loop; so are .gen.ts types, which no build reads.
             non_py_changes = [
-                (change_type, path) for change_type, path in changes if not path.endswith((".py", ".pyi"))
+                (change_type, path) for change_type, path in changes if not path.endswith((".py", ".pyi", ".gen.ts"))
             ]
             if not non_py_changes:
                 continue

@@ -17,13 +17,14 @@ from types import ModuleType
 from typing import Any
 
 from fastapi import FastAPI, WebSocket
+from n6k_fusion import Provider, Server
 from nextpy_server.discover import PAGE_EXTENSIONS
 
 from n6k_app.actions import page_actions
 from n6k_app.auth import Auth
-from n6k_app.database import Database
+from n6k_app.database import catalogs_by_slug, databases_in
 from n6k_app.frontend import Page
-from n6k_app.serve import serve_databases
+from n6k_app.serve import build_server, reject, serve_databases
 
 _log = logging.getLogger(__name__)
 
@@ -106,30 +107,45 @@ def _page_data_module(slug: str) -> ModuleType | None:
             sys.path.remove(src_dir)
 
 
-def _page_databases(slug: str) -> dict[str, Database]:
-    """Every ``Database`` in this page's ``data.py`` namespace (defined or
-    imported), keyed by variable name = catalog alias. Also the map a render binds
-    members against, so a member from a database this page doesn't name is a loud error.
-    """
+def _page_databases(slug: str) -> dict[str, Provider]:
+    """Also what a render names databases by, so ``ref()`` of one this page doesn't name is a loud error."""
     module = _page_data_module(slug)
-    return {} if module is None else _databases_in(module)
+    return {} if module is None else databases_in(module)
 
 
-def _databases_in(module: ModuleType) -> dict[str, Database]:
-    return {name: obj for name, obj in vars(module).items() if isinstance(obj, Database)}
+def server_for(app: FastAPI, slug: str) -> Server:
+    """The page's own, for all its clients. Pages may each have a ``db``."""
+    servers: dict[str, Server] = app.state.n6k_servers
+    if slug not in servers:
+        servers[slug] = build_server(_page_databases(slug))
+    return servers[slug]
 
 
-def render_tree(slug: str, state: dict[str, Any], catalogs: dict[str, Database] | None = None) -> dict[str, Any]:
+async def open_all(app: FastAPI) -> None:
+    """Opens every database, or raises with the reason for each that cannot be."""
+    app_dir = Path(os.environ.get("N6K_APP_DIR") or os.getcwd())
+    servers = {slug: server_for(app, slug) for slug in catalogs_by_slug(app_dir, app_dir.name)}
+    failed = []
+    for slug, server in servers.items():
+        try:
+            await server.finalize()
+        except ValueError as exc:
+            failed.append(f"page {slug}: {exc}")
+    if failed:
+        raise ValueError("\n".join(failed))
+
+
+def render_tree(slug: str, state: dict[str, Any], databases: dict[str, Provider] | None = None) -> dict[str, Any]:
     """Run ``<slug>/page.py``'s page() against state and return its tree.
 
-    ``catalogs`` is this page's ``{alias: Database}``; read fresh from
-    ``_page_databases`` when omitted, so a member always resolves its alias against
+    ``databases`` is this page's ``{name: database}``; read fresh from
+    ``_page_databases`` when omitted, so ``ref()`` always resolves its name against
     the data module as it stands now rather than a map captured at connect time.
     """
     try:
-        if catalogs is None:
-            catalogs = _page_databases(slug)
-        return _load_page(slug).render(state, catalogs)
+        if databases is None:
+            databases = _page_databases(slug)
+        return _load_page(slug).render(state, databases)
     except Exception as exc:  # surface author/runtime errors into the tree
         _log.exception("render_tree failed for slug=%s", slug)
         return {
@@ -149,39 +165,45 @@ def register_page_mux_ws(app: FastAPI) -> None:
     """One websocket per page at ``/<slug>/ws`` (bare ``/ws`` for the index page),
     the path the duckdb extension builds from ``ATTACH 'n6k://host/<slug>'``:
 
-    - binary frames → the page's DuckDB catalog(s), by the alias each client names in
-      its ``FT_OPEN``.
+    - binary frames → the page's databases, by the name each client asks for in its
+      ``FT_OPEN``.
     - text frames → JSON-RPC: ``render(state)`` when the page has a ``page.py``, and
       every ``@action`` its ``data.py`` binds, those also as MCP tools; plus the MCP
       tool ``show_page`` when the page has any page file.
     """
 
+    app.state.n6k_servers = {}
+
     async def serve_page(ws: WebSocket, slug: str) -> None:
-        await ws.accept()
+        try:
+            # Dev: import this page's data.py on first connect. Absent in serve, where
+            # discovery already imported everything.
+            ensure = getattr(app.state, "_n6k_ensure_loaded", None)
+            if ensure is not None:
+                await ensure(app, slug)
+            module = _page_data_module(slug)
+            databases = {} if module is None else databases_in(module)
+            server = server_for(app, slug)
+        except Exception as exc:
+            _log.exception("could not load the data.py of page %s", slug)
+            await reject(ws, 1011, f"{type(exc).__name__}: {exc}")
+            return
 
-        # Dev: import this page's data.py on first connect. Absent in serve, where
-        # discovery already imported everything.
-        ensure = getattr(app.state, "_n6k_ensure_loaded", None)
-        if ensure is not None:
-            await ensure(app, slug)
-
-        module = _page_data_module(slug)
-        page_dbs: dict[str, Database] = {} if module is None else _databases_in(module)
         actions = [] if module is None else page_actions(module)
         app_dir = os.environ.get("N6K_APP_DIR") or os.getcwd()
         source = _page_source(app_dir, slug)
         has_page = source is not None and source.suffix == ".py"
-        _log.debug("serve_page: slug=%s page=%s catalogs=%s", slug, source, list(page_dbs))
+        _log.debug("serve_page: slug=%s page=%s catalogs=%s", slug, source, list(databases))
 
-        if not page_dbs and not actions and source is None:
-            await ws.close(code=4404, reason=f"page {slug!r} serves nothing")
+        if not databases and not actions and source is None:
+            await reject(ws, 4404, f"page {slug!r} serves nothing")
             return
 
         render = functools.partial(render_tree, slug) if has_page else None
         show = functools.partial(show_page, slug, source) if source is not None else None
         auth: Auth | None = getattr(app.state, "n6k_auth", None)
         check = None if auth is None else auth.hello_check(ws)
-        await serve_databases(ws, slug, page_dbs, actions, render, show, check=check)
+        await serve_databases(ws, slug, server, databases, actions, render, show, check=check)
 
     @app.websocket("/{slug:path}/ws")
     async def page_ws(ws: WebSocket, slug: str) -> None:

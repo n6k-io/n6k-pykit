@@ -1,18 +1,17 @@
 """A page socket's text frames: JSON-RPC ``render`` plus every ``@action``, the
-actions also served as MCP tools, plus the MCP-only ``show_page``. Built per
-connection, bound to its Sessions."""
+actions also served as MCP tools, plus the MCP-only ``show_page``."""
 
 import asyncio
-from typing import TYPE_CHECKING, Any, Callable
+import logging
+from typing import Any, Awaitable, Callable
 
 from mcp.server.mcpserver import MCPServer
-from n6k_server.jsonrpc import JsonRpc, JsonRpcApp
+from n6k_fusion import Provider, TextSession
 
 from n6k_app.actions import Action, action_handler
-from n6k_app.session_state import Session
+from n6k_app.jsonrpc import JsonRpc, JsonRpcApp, JsonRpcSession
 
-if TYPE_CHECKING:
-    from n6k_app.database import Database
+_log = logging.getLogger(__name__)
 
 Render = Callable[[dict[str, Any]], dict[str, Any]]
 Show = Callable[[dict[str, Any]], dict[str, Any]]
@@ -20,9 +19,8 @@ Show = Callable[[dict[str, Any]], dict[str, Any]]
 
 def build_text_app(
     name: str,
-    databases: dict[str, "Database"],
+    databases: dict[str, Provider],
     actions: list[Action],
-    sessions: dict[str, Session],
     render: Render | None,
     show: Show | None = None,
 ) -> JsonRpcApp:
@@ -36,7 +34,7 @@ def build_text_app(
         raise ValueError("an action named 'render' clashes with this page's render method; rename it.")
     if show is not None and "show_page" in owners:
         raise ValueError("an action named 'show_page' clashes with this page's show_page tool; rename it.")
-    handlers = {act.name: action_handler(act, databases, sessions) for act in actions}
+    handlers = {act.name: action_handler(act, databases) for act in actions}
 
     rpc = JsonRpc()
     mcp = MCPServer(name)
@@ -61,3 +59,31 @@ def build_text_app(
 
         mcp.add_tool(show_page, name="show_page")
     return JsonRpcApp(rpc, mcp)
+
+
+def text_handler(app: JsonRpcApp) -> Callable[[TextSession], Awaitable[None]]:
+    """For ``n6k_fusion.Server.handle``. A task per message, so that a slow one holds up no other."""
+
+    async def handler(client: TextSession) -> None:
+        session = app.open()
+        tasks: set[asyncio.Task[None]] = set()
+        try:
+            async for message in client:
+                task = asyncio.create_task(_answer(session, message, client))
+                tasks.add(task)
+                task.add_done_callback(tasks.discard)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await session.aclose()
+
+    return handler
+
+
+async def _answer(session: JsonRpcSession, message: str, client: TextSession) -> None:
+    try:
+        await session.handle(message, client.send)
+    except ConnectionError:
+        _log.debug("dropping a reply: the client has left")
+    except Exception:
+        _log.exception("text handler failed")

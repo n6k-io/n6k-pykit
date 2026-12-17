@@ -11,7 +11,7 @@ def setup_logging(log_level: str = "info") -> None:
     formatter = logging.Formatter(LOG_FORMAT)
     handler = logging.StreamHandler()
     handler.setFormatter(formatter)
-    for name in ("nextpy_server", "n6k_app", "n6k", "n6k_server"):
+    for name in ("nextpy_server", "n6k_app", "n6k", "n6k_fusion", "n6k_server"):
         logger = logging.getLogger(name)
         logger.setLevel(level)
         if not logger.handlers:

@@ -42,4 +42,4 @@ async def test_memory_limit_is_read_in_megabytes(monkeypatch: pytest.MonkeyPatch
     with pytest.raises(ValueError, match="memory limit"):
         build_server({})
     monkeypatch.setenv(MEMORY_LIMIT_ENV, "64")
-    await build_server({"db": PythonDatabase()}).finalize()
+    await build_server({"db": PythonDatabase()}).wait_until_open()

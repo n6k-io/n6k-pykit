@@ -17,11 +17,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# `n6k kernel` still serves with DuckDB.
 kernel = [
-    "n6k-duckdb>=0.13.5",
-    "duckdb==2.0.0",
-    "duckdb-virtual-catalog>=0.2.3",
     "pyarrow>=26",
     "pandas>=3.1",
 ]
@@ -33,6 +29,7 @@ n6k = "n6k_app.cli:cli"
 [dependency-groups]
 dev = [
     "n6k[kernel,selftest]",
+    "n6k-duckdb>=0.13.5",
     "black>=26.10",
     "flake8>=7.5",
     "mypy>=2.4",

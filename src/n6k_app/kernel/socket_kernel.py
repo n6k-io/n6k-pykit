@@ -4,50 +4,17 @@ Each connection carries the kernel's catalog (n6k binary frames) and the exec AP
 (JSON-RPC text frames)."""
 
 import asyncio
-import logging
 import os
 import sys
-from typing import Any
 
-import duckdb
-from n6k_server.jsonrpc import JsonRpcApp
-from n6k_server.pump import serve_and_close_connection
-from n6k_server.stream import StreamTransport, serve_unix
-from virtual_catalog.provider import release_providers
+from n6k_fusion import Server, TextSession
 
+from n6k_app.jsonrpc import JsonRpcApp
 from n6k_app.kernel.capture import Capture
-from n6k_app.kernel.catalog import CATALOG, open_catalog
+from n6k_app.kernel.catalog import CATALOG
 from n6k_app.kernel.kernel import Kernel
-
-log = logging.getLogger(__name__)
-
-
-async def serve_connection(kernel: Kernel, transport: StreamTransport) -> None:
-    served_cursor: duckdb.DuckDBPyConnection | None = None
-    try:
-        con = await open_catalog(
-            kernel.global_vars, kernel.local_vars, invalidator=kernel.invalidator, catalog=kernel.catalog
-        )
-
-        def authenticate(_ws: Any, served: duckdb.DuckDBPyConnection, _token: str, **_params: str) -> list[str]:
-            nonlocal served_cursor
-            served_cursor = served.cursor()
-            kernel.invalidator.bind(asyncio.get_running_loop(), served_cursor)
-            return [kernel.catalog]
-
-        await serve_and_close_connection(
-            transport,
-            con,
-            authenticate,
-            {},
-            text_app=JsonRpcApp(kernel.rpc),
-            on_serve=kernel.on_serve,
-            on_close=release_providers,
-        )
-    finally:
-        kernel.disconnect(transport)
-        if served_cursor is not None:
-            kernel.invalidator.unbind(served_cursor)
+from n6k_app.stream import serve_unix
+from n6k_app.text_app import text_handler
 
 
 def _start_kernel(catalog: str) -> Kernel:
@@ -62,7 +29,19 @@ def _start_kernel(catalog: str) -> Kernel:
 
 
 async def listen(kernel: Kernel, path: str) -> None:
-    await serve_unix(path, lambda transport: serve_connection(kernel, transport))
+    server = Server()
+    server.add(kernel.name, kernel.catalog.db)
+    await server.wait_until_open()
+    answer = text_handler(JsonRpcApp(kernel.rpc))
+
+    async def handler(session: TextSession) -> None:
+        await kernel.connect(session)
+        try:
+            await answer(session)
+        finally:
+            kernel.disconnect(session)
+
+    await serve_unix(path, lambda ws: server.handle(ws, text={"jsonrpc": handler}))
 
 
 def run_kernel_listen(path: str, catalog: str = CATALOG) -> None:

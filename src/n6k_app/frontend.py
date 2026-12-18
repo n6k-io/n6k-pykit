@@ -27,9 +27,13 @@ from n6k_fusion import Provider, Table, View, catalogs
 
 __all__ = [
     "Components",
+    "DataSource",
     "Page",
     "page",
 ]
+
+DataSource = Table[Any] | View
+"""What ``data=`` takes besides a table name. The generated ``components.pyi`` names it."""
 
 
 def _filters(spec: dict[str, Any]) -> list[dict[str, Any]]:

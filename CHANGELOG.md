@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### `n6k kernel`
+
+- Serves on n6k-fusion. `n6k[kernel]` no longer installs `n6k-duckdb`, `duckdb` or `duckdb-virtual-catalog`.
+- The catalog-changed push is sent when the served tables change, not on every rebinding.
+- The raw-SQL query op (op 7) is no longer served; query with a DuckDB client.
+- A DataFrame that cannot be served (e.g. duplicate column names) is skipped with a warning; the rest are served. One named `python` or `sh` is not served.
+
 ## 0.10.0
 
 Breaking: a page's text traffic is now the driver's JSON-RPC 2.0 + MCP.

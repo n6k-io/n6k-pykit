@@ -176,7 +176,7 @@ with TestClient(discover_app({str(app_dir)!r}, eager=True)) as client:
 def test_a_command_names_the_extra_it_needs(app_dir: Path, args: list[str], extra: str) -> None:
     script = _WITHOUT.replace('raise ModuleNotFoundError(f"No module named {name!r}", name=name)', "pass")
     script += "import importlib.util as u\nfound = u.find_spec\n"
-    script += "u.find_spec = lambda n, *a: None if n in ('duckdb', 'n6k_server') else found(n, *a)\n"
+    script += "u.find_spec = lambda n, *a: None if n in ('duckdb', 'pyarrow') else found(n, *a)\n"
     script += "from n6k_app.cli import cli; cli()"
     ran = subprocess.run([sys.executable, "-c", script, *args], capture_output=True, text=True, timeout=60)
     assert ran.returncode == 1

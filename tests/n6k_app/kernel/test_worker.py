@@ -86,8 +86,8 @@ def test_cell_streams_displays_and_completes() -> None:
     emitted = _Emitted()
     g: dict[str, Any] = {"display": display, "out": Capture("stdout", io.StringIO())}
     loc: dict[str, Any] = {}
-    changed = threading.Event()
-    w = _worker(emitted, g, loc, changed.set)
+    changed: queue.Queue[set[str]] = queue.Queue()
+    w = _worker(emitted, g, loc, changed.put)
     w.add_work("c1", "x = 41\nprint('hi', file=out)\nx + 1", 1)
     msgs = emitted.until_completed()
     assert msgs[0] == ("process.status", {"cell_id": "c1", "state": "running"})
@@ -101,7 +101,10 @@ def test_cell_streams_displays_and_completes() -> None:
         {"cell_id": "c1", "state": "completed", "success": True, "interrupted": False, "added_vars": ["x"]},
     )
     assert loc["x"] == 41
-    assert changed.wait(5)
+    assert changed.get(timeout=5) == {"x"}
+    w.add_work("c2", "del x", 2)
+    emitted.until_completed()
+    assert changed.get(timeout=5) == {"x"}
 
 
 def test_failing_cell_streams_traceback() -> None:

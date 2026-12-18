@@ -97,7 +97,9 @@ class JsonRpc:
 
 
 class JsonRpcApp:
-    def __init__(self, rpc: JsonRpc, mcp: "MCPServer") -> None:
+    """Without ``mcp``, a request for a method ``rpc`` lacks is answered METHOD_NOT_FOUND."""
+
+    def __init__(self, rpc: JsonRpc, mcp: "MCPServer | None" = None) -> None:
         self._rpc = rpc
         self._mcp = mcp
 
@@ -108,11 +110,11 @@ class JsonRpcApp:
 class JsonRpcSession:
     """One connection's."""
 
-    def __init__(self, rpc: JsonRpc, mcp: "MCPServer") -> None:
+    def __init__(self, rpc: JsonRpc, mcp: "MCPServer | None") -> None:
         from n6k_app.mcp_session import McpSession
 
         self._rpc = rpc
-        self._mcp = McpSession(mcp)
+        self._mcp = None if mcp is None else McpSession(mcp)
 
     async def handle(self, text: str, send: SendText) -> None:
         """Run on its own task per message: MCP needs them fed in arrival order, which holds up to
@@ -123,12 +125,18 @@ class JsonRpcSession:
             return await send(_dumps(error(None, PARSE_ERROR, "parse error")))
         if not isinstance(message, dict):
             return await send(_dumps(error(None, INVALID_REQUEST, "batches are not supported")))
-        if message.get("method") in self._rpc:
+        method = message.get("method")
+        if method in self._rpc:
             response = await self._rpc.call(message)
-        else:
+        elif self._mcp is not None:
             response = self._mcp.feed(text, send)
+        elif method is not None and "id" in message:
+            response = error(message["id"], METHOD_NOT_FOUND, f"method not found: {method}")
+        else:
+            response = None
         if response is not None:
             await send(_dumps(response))
 
     async def aclose(self) -> None:
-        await self._mcp.aclose()
+        if self._mcp is not None:
+            await self._mcp.aclose()

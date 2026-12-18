@@ -474,7 +474,7 @@ def kernel(listen_path: str, catalog: str, log_level: str) -> None:
     if not catalog.isidentifier():
         raise click.ClickException(f"--catalog {catalog!r} is not a valid identifier")
 
-    _require("kernel", "n6k_server", "virtual_catalog", "duckdb", "pyarrow")
+    _require("kernel", "pyarrow")
     from n6k_app.kernel.socket_kernel import run_kernel_listen
 
     setup_logging(log_level)

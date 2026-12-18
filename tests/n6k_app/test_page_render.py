@@ -97,3 +97,13 @@ def test_a_filters_list_passes_through_unchanged() -> None:
         c.Metric(label="n", data="t", filters=given)
 
     assert home.render({})["children"][0]["props"]["filters"] == given
+
+
+def test_data_source_is_what_a_page_passes_as_data() -> None:
+    from typing import Any, get_args
+
+    from n6k_fusion import Table, View
+
+    from n6k_app.frontend import DataSource
+
+    assert get_args(DataSource) == (Table[Any], View)

@@ -7,7 +7,7 @@ import tempfile
 import threading
 import time
 import traceback
-from collections.abc import Iterator, MutableMapping
+from collections.abc import Iterator, MutableMapping, Set
 from queue import Queue
 from typing import Any, Callable, Optional
 
@@ -70,7 +70,7 @@ class Worker(threading.Thread):
         emit: Emit,
         global_vars: dict[str, Any],
         local_vars: dict[str, Any],
-        on_bindings_changed: Optional[Callable[[], None]] = None,
+        on_bindings_changed: Optional[Callable[[Set[str]], None]] = None,
     ) -> None:
         super().__init__(daemon=True)
         self.emit = emit
@@ -161,8 +161,8 @@ class Worker(threading.Thread):
                 "added_vars": sorted(local_proxy.added),
             },
         )
-        if self.on_bindings_changed is not None and (local_proxy.added or local_proxy.removed):
-            self.on_bindings_changed()
+        if self.on_bindings_changed is not None and (changed := local_proxy.added | local_proxy.removed):
+            self.on_bindings_changed(changed)
 
     def _exec(self, cell_id: str, code: str, run: int, local_proxy: LocalProxy) -> bool:
         self.emit("process.status", {"cell_id": cell_id, "state": "running"})

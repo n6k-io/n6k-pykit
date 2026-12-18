@@ -174,7 +174,7 @@ tests/
 ## Extras
 
 - `n6k[selftest]`: DuckDB, for `n6k selftest`.
-- `n6k[kernel]`: the DuckDB server, for `n6k kernel`.
+- `n6k[kernel]`: pandas and pyarrow, for `n6k kernel`.
 
 ## Tests
 

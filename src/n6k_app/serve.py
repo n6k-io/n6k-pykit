@@ -20,7 +20,7 @@ Check = Callable[[str], Awaitable[dict[str, Any]]]
 
 
 def build_server(databases: dict[str, Provider]) -> Server:
-    """They open on threads meanwhile; ``finalize()`` waits for them, and raises if one cannot."""
+    """They open on threads meanwhile; ``wait_until_open()`` waits for them, and raises if one cannot."""
     for name in databases:
         if problem := catalog_name_error(name):
             raise ValueError(f"database bound as '{name}' cannot be served: {problem}")

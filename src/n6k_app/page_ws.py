@@ -128,7 +128,7 @@ async def open_all(app: FastAPI) -> None:
     failed = []
     for slug, server in servers.items():
         try:
-            await server.finalize()
+            await server.wait_until_open()
         except ValueError as exc:
             failed.append(f"page {slug}: {exc}")
     if failed:

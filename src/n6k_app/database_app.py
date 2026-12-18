@@ -19,7 +19,7 @@ def database_app(py_file: str | Path) -> Starlette:
 
     @asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:
-        await server.finalize()
+        await server.wait_until_open()
         yield
 
     async def ws_endpoint(ws: WebSocket) -> None:

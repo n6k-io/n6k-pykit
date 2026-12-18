@@ -16,7 +16,7 @@ async def _listen(py_file: str, path: str) -> None:
     databases, actions = load_database_file(py_file)
     name = Path(py_file).stem
     server = build_server(databases)
-    await server.finalize()
+    await server.wait_until_open()
     await serve_unix(path, lambda ws: serve_databases(ws, name, server, databases, actions))
 
 

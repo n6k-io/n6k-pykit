@@ -1,6 +1,6 @@
 [project]
 name = "n6k"
-version = "0.13.3"
+version = "0.14.0"
 description = "Arrow/Parquet REST server"
 license = "MIT"
 requires-python = ">=3.14"
@@ -8,7 +8,7 @@ dependencies = [
     "click>=8.5",
     "fastapi>=0.162",
     "uvicorn[standard]>=0.54",
-    "n6k-fusion>=0.0.1",
+    "n6k-fusion>=0.2.0",
     "mcp>=2.3,<3",
     "python-dotenv>=1.2",
     "mistune>=3.4",
@@ -40,9 +40,6 @@ dev = [
     "jsonschema>=4.26.0",
     "types-jsonschema>=4.26.0.20261006",
 ]
-
-[tool.uv.sources]
-n6k-fusion = { path = "../n6k-fusion", editable = true }
 
 [build-system]
 requires = ["hatchling>=1.33"]

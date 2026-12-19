@@ -13,44 +13,25 @@ from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from n6k_app.database_app import database_app
+from tests.n6k_app.live import rows, running
 
 _FILE = """\
-from typing import Annotated
+from n6k_fusion import PythonDatabase, session
+from n6k_app import action
 
-import pandas as pd
-from n6k_app import Database, Session, action
-
-sales = Database()
+sales = PythonDatabase()
 
 
-@sales.data()
+@sales.table("orders")
 def orders():
-    return pd.DataFrame({"id": [1, 2, 3]})
+    return {"id": [1, 2, 3]}
 
 
 @action
-def order_count(session: Annotated[Session, sales]) -> list:
-    return [len(orders()), session.catalog]
+def order_count() -> list:
+    session()["counted"] = True
+    return [len(orders()["id"]), session()["counted"]]
 """
-
-
-def _extensions_loadable() -> bool:
-    import duckdb
-    from n6k_server.extension import load_n6k_server
-    from virtual_catalog.extension import load_vcatprovider
-
-    con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
-    try:
-        load_n6k_server(con)
-        load_vcatprovider(con)
-    except Exception:
-        return False
-    finally:
-        con.close()
-    return True
-
-
-pytestmark = pytest.mark.skipif(not _extensions_loadable(), reason="needs the n6k_server extension")
 
 
 @pytest.fixture
@@ -69,14 +50,6 @@ def _hello_frame() -> bytes:
     )
 
 
-def _end(ws: Any) -> None:
-    """A second HELLO is a protocol error: the server closes and the serve unwinds."""
-    ws.send_bytes(_hello_frame())
-    with pytest.raises(WebSocketDisconnect):
-        while True:
-            ws.receive_bytes()
-
-
 def _recv_text(ws: Any) -> dict[str, Any]:
     while True:
         message = ws.receive()
@@ -89,8 +62,7 @@ def test_an_action_answers_over_jsonrpc(client: TestClient) -> None:
         ws.send_bytes(_hello_frame())
         assert unpack_frame(ws.receive_bytes())[0]["t"] == FT_HELLO_ACK
         ws.send_text(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "order_count"}))
-        assert _recv_text(ws) == {"jsonrpc": "2.0", "id": 1, "result": [3, "sales"]}
-        _end(ws)
+        assert _recv_text(ws) == {"jsonrpc": "2.0", "id": 1, "result": [3, True]}
 
 
 def test_a_catalog_from_the_file_opens(client: TestClient) -> None:
@@ -102,7 +74,21 @@ def test_a_catalog_from_the_file_opens(client: TestClient) -> None:
             header, _ = unpack_frame(ws.receive_bytes())
             if header["t"] == FT_OPEN_ACK:
                 break
-        _end(ws)
+
+
+def test_a_client_reads_rows(tmp_path: Path) -> None:
+    py_file = tmp_path / "shop.py"
+    py_file.write_text(_FILE)
+    with running(database_app(py_file)) as at:
+        assert rows(at, "sales", "SELECT sum(id) FROM sales.orders") == [(6,)]
+
+
+def test_it_does_not_start_if_a_database_cannot_be_opened(tmp_path: Path) -> None:
+    py_file = tmp_path / "shop.py"
+    py_file.write_text(_FILE.replace('return {"id": [1, 2, 3]}', 'raise RuntimeError("no orders")'))
+    with pytest.raises(ValueError, match="sales: main.orders: RuntimeError: no orders"):
+        with TestClient(database_app(py_file)):
+            pass
 
 
 def test_only_ws_is_served(client: TestClient) -> None:
@@ -115,5 +101,5 @@ def test_only_ws_is_served(client: TestClient) -> None:
 def test_a_file_without_a_database_is_refused(tmp_path: Path) -> None:
     py_file = tmp_path / "empty.py"
     py_file.write_text("x = 1\n")
-    with pytest.raises(ValueError, match="defines no Database"):
+    with pytest.raises(ValueError, match="defines no database"):
         database_app(py_file)

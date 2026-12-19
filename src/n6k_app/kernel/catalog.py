@@ -1,31 +1,20 @@
-"""Expose the kernel's in-memory DataFrames as an n6k catalog (named by ``open_catalog``'s ``catalog``).
+"""Expose the kernel's in-memory DataFrames as an n6k database.
 
 The ``python`` RPC execs into the globals and ``sh`` runs a subprocess: arbitrary code,
 the same capability the exec channel grants. Access control is the socket, not these ops.
 """
 
-import asyncio
-import concurrent.futures
 import logging
 import os
 import platform
 import subprocess
 import sys
-from collections.abc import Callable, Mapping
-from typing import Any, Optional
+import threading
+from collections.abc import Iterable, Mapping
+from typing import Any
 
-import duckdb
 import pyarrow as pa
-
-from n6k_server.extension import load_n6k_server
-from virtual_catalog.extension import load_vcatprovider
-from virtual_catalog.provider import (
-    TableNotFound,
-    TableProvider,
-    invalidate_provider_tables,
-    register_provider,
-)
-from virtual_catalog.table_functions import TableFunction, register_table_functions
+from n6k_fusion import PythonDatabase
 
 log = logging.getLogger(__name__)
 
@@ -40,6 +29,29 @@ _SH_RPC_FIELDS: "list[pa.Field[Any]]" = [
     pa.field("stderr", pa.string()),
 ]
 SH_RPC_SCHEMA = pa.schema(_SH_RPC_FIELDS)
+RPCS = ("python", "sh")
+
+_KERNEL_FIELDS: "list[pa.Field[Any]]" = [
+    pa.field("language", pa.string()),
+    pa.field("python_version", pa.string()),
+    pa.field("python_version_short", pa.string()),
+    pa.field("implementation", pa.string()),
+    pa.field("executable", pa.string()),
+    pa.field("platform", pa.string()),
+    pa.field("system", pa.string()),
+    pa.field("machine", pa.string()),
+    pa.field("pid", pa.int64()),
+    pa.field("cwd", pa.string()),
+]
+KERNEL_SCHEMA = pa.schema(_KERNEL_FIELDS)
+_VARS_FIELDS: "list[pa.Field[Any]]" = [
+    pa.field("name", pa.string()),
+    pa.field("type", pa.string()),
+    pa.field("scope", pa.string()),
+    pa.field("is_dataframe", pa.bool_()),
+    pa.field("summary", pa.string()),
+]
+VARS_SCHEMA = pa.schema(_VARS_FIELDS)
 
 
 def _is_dataframe(value: Any) -> bool:
@@ -85,8 +97,7 @@ def _safe_summary(value: Any, limit: int = 120) -> str:
 
 
 class Namespaces:
-    """Later namespaces win on name collision. A client's cached catalog still needs
-    ``CatalogInvalidator`` to see new DataFrames."""
+    """Later namespaces win on name collision."""
 
     def __init__(self, *namespaces: Mapping[str, Any]) -> None:
         self.namespaces = namespaces
@@ -104,7 +115,7 @@ class Namespaces:
             value = ns.get(table)
             if value is not None and _is_dataframe(value):
                 return value
-        raise TableNotFound(table)
+        raise KeyError(table)
 
     def collect_vars(self) -> list[dict[str, Any]]:
         last = len(self.namespaces) - 1
@@ -124,192 +135,86 @@ class Namespaces:
         return list(seen.values())
 
 
-class DataFrameProvider(TableProvider):
+def kernel_table() -> pa.Table:
+    data: dict[str, list[Any]] = {
+        "language": ["python"],
+        "python_version": [sys.version],
+        "python_version_short": [platform.python_version()],
+        "implementation": [platform.python_implementation()],
+        "executable": [sys.executable],
+        "platform": [platform.platform()],
+        "system": [platform.system()],
+        "machine": [platform.machine()],
+        "pid": [os.getpid()],
+        "cwd": [os.getcwd()],
+    }
+    return pa.table(data, schema=KERNEL_SCHEMA)
+
+
+def vars_table(namespaces: Namespaces) -> pa.Table:
+    rows = namespaces.collect_vars()
+    return pa.table({field.name: [r[field.name] for r in rows] for field in VARS_SCHEMA}, schema=VARS_SCHEMA)
+
+
+def _sh(command: str) -> pa.Table:
+    """A non-zero exit is reported in ``returncode``, not raised."""
+    proc = subprocess.run(command, shell=True, capture_output=True, text=True)
+    return pa.table(
+        {"returncode": [proc.returncode], "stdout": [proc.stdout], "stderr": [proc.stderr]},
+        schema=SH_RPC_SCHEMA,
+    )
+
+
+class KernelCatalog:
+    """``db`` serves ``main``: a table per DataFrame plus the ``python`` and ``sh`` RPCs, and ``metadata``.
+    Tables follow the namespaces only through ``update``/``refresh``."""
+
     def __init__(self, namespaces: Namespaces) -> None:
-        self._ns = namespaces
+        self.namespaces = namespaces
+        self.db = PythonDatabase()
+        self._served: set[str] = set()
+        self._lock = threading.Lock()
+        self.db.table(f"{METADATA_SCHEMA}.kernel", kernel_table, returns=KERNEL_SCHEMA, cache=False)
+        self.db.table(f"{METADATA_SCHEMA}.vars", lambda: vars_table(namespaces), returns=VARS_SCHEMA, cache=False)
+        self.db.rpc(f"{DEFAULT_SCHEMA}.python", self._python, returns=PYTHON_RPC_SCHEMA)
+        self.db.rpc(f"{DEFAULT_SCHEMA}.sh", _sh, returns=SH_RPC_SCHEMA)
 
-    async def tables(self) -> list[str]:
-        return list(self._ns.frames())
-
-    async def table(self, name: str) -> pa.Table:
-        return _to_arrow(self._ns.frame(name))
-
-
-class MetadataProvider(TableProvider):
-    """``<catalog>.metadata``: rebuilt on every request."""
-
-    def __init__(self, namespaces: Namespaces) -> None:
-        self._ns = namespaces
-
-    def _builders(self) -> dict[str, Callable[[], pa.Table]]:
-        return {"kernel": self._build_kernel_table, "vars": self._build_vars_table}
-
-    async def tables(self) -> list[str]:
-        return list(self._builders())
-
-    async def table(self, name: str) -> pa.Table:
-        builder = self._builders().get(name)
-        if builder is None:
-            raise TableNotFound(name)
-        return builder()
-
-    def _build_kernel_table(self) -> pa.Table:
-        fields: list[pa.Field[Any]] = [
-            pa.field("language", pa.string()),
-            pa.field("python_version", pa.string()),
-            pa.field("python_version_short", pa.string()),
-            pa.field("implementation", pa.string()),
-            pa.field("executable", pa.string()),
-            pa.field("platform", pa.string()),
-            pa.field("system", pa.string()),
-            pa.field("machine", pa.string()),
-            pa.field("pid", pa.int64()),
-            pa.field("cwd", pa.string()),
-        ]
-        schema = pa.schema(fields)
-        data: dict[str, list[Any]] = {
-            "language": ["python"],
-            "python_version": [sys.version],
-            "python_version_short": [platform.python_version()],
-            "implementation": [platform.python_implementation()],
-            "executable": [sys.executable],
-            "platform": [platform.platform()],
-            "system": [platform.system()],
-            "machine": [platform.machine()],
-            "pid": [os.getpid()],
-            "cwd": [os.getcwd()],
-        }
-        return pa.table(data, schema=schema)
-
-    def _build_vars_table(self) -> pa.Table:
-        fields: list[pa.Field[Any]] = [
-            pa.field("name", pa.string()),
-            pa.field("type", pa.string()),
-            pa.field("scope", pa.string()),
-            pa.field("is_dataframe", pa.bool_()),
-            pa.field("summary", pa.string()),
-        ]
-        schema = pa.schema(fields)
-        rows = self._ns.collect_vars()
-        data: dict[str, list[Any]] = {
-            "name": [r["name"] for r in rows],
-            "type": [r["type"] for r in rows],
-            "scope": [r["scope"] for r in rows],
-            "is_dataframe": [r["is_dataframe"] for r in rows],
-            "summary": [r["summary"] for r in rows],
-        }
-        return pa.table(data, schema=schema)
-
-
-def table_functions(namespaces: Namespaces, invalidator: Optional["CatalogInvalidator"] = None) -> list[TableFunction]:
-    """Exceptions reach the client as ERR (``register_rpc_streams``); ``sh`` reports a non-zero
-    exit in ``returncode`` and does not raise."""
-
-    def python(code: str) -> pa.Table:
-        target = namespaces.namespaces[0] if namespaces.namespaces else {}
+    def _python(self, code: str) -> pa.Table:
+        target = self.namespaces.namespaces[0] if self.namespaces.namespaces else {}
         exec(compile(code, "<n6k_rpc_python>", "exec"), target)  # type: ignore[arg-type]
-        if invalidator is not None:
-            invalidator.invalidate([DEFAULT_SCHEMA])
+        self.refresh()
         return pa.table({"ok": [True]}, schema=PYTHON_RPC_SCHEMA)
 
-    def sh(command: str) -> pa.Table:
-        proc = subprocess.run(command, shell=True, capture_output=True, text=True)
-        return pa.table(
-            {
-                "returncode": [proc.returncode],
-                "stdout": [proc.stdout],
-                "stderr": [proc.stderr],
-            },
-            schema=SH_RPC_SCHEMA,
-        )
+    def refresh(self) -> None:
+        self.update(set(self.namespaces.frames()) | self._served)
 
-    return [
-        TableFunction(python, returns=PYTHON_RPC_SCHEMA),
-        TableFunction(sh, returns=SH_RPC_SCHEMA),
-    ]
+    def update(self, names: Iterable[str]) -> None:
+        """Serve each of ``names`` as it is now bound: replaced if it is a DataFrame, removed if not."""
+        with self._lock:
+            for name in names:
+                self._update(name)
 
-
-class CatalogInvalidator:
-    """Thread-safe handle for telling the attached n6k client its cached catalog
-    is stale.
-
-    The catalog serves on the kernel's asyncio loop while cells run on worker
-    threads. After a cell changes the namespace, a worker calls
-    ``invalidate()``: the provider catalog refills on its next lookup and the
-    client gets a CATALOG_INVALIDATED push, so the next ``SHOW TABLES``
-    refetches — without it, DataFrames created after attach stay invisible.
-
-    A no-op until the catalog is serving (``bind``); an unconnected client
-    refetches on its next attach anyway. ``con`` is a cursor of the served
-    connection, since the serving CALL holds the connection itself.
-    """
-
-    def __init__(self, catalog: str = CATALOG) -> None:
-        self.catalog = catalog
-        self._bound: list[tuple[asyncio.AbstractEventLoop, duckdb.DuckDBPyConnection]] = []
-
-    def bind(self, loop: asyncio.AbstractEventLoop, con: duckdb.DuckDBPyConnection) -> None:
-        self._bound = [*self._bound, (loop, con)]
-
-    def unbind(self, con: duckdb.DuckDBPyConnection) -> None:
-        self._bound = [b for b in self._bound if b[1] is not con]
-
-    def invalidate(self, schemas: list[str]) -> list[concurrent.futures.Future[None]]:
-        """Schedule the invalidation on every bound catalog's loop; empty when unbound. Safe to
-        call from any thread; never raises into the caller."""
-        return [
-            f for loop, con in self._bound if (f := self._invalidate_one(loop, con, self.catalog, schemas)) is not None
-        ]
-
-    @staticmethod
-    def _invalidate_one(
-        loop: asyncio.AbstractEventLoop, con: duckdb.DuckDBPyConnection, catalog: str, schemas: list[str]
-    ) -> Optional[concurrent.futures.Future[None]]:
-        def _push() -> None:
-            with con.cursor() as cur:
-                cur.execute(
-                    "CALL n6k_serve_push_invalidate(?, ?)",
-                    [catalog, *schemas],
-                ).fetchall()
-
-        async def _invalidate() -> None:
-            try:
-                await invalidate_provider_tables(con, catalog=catalog)
-                await asyncio.to_thread(_push)
-                log.debug("pushed catalog invalidation for schemas %s", schemas)
-            except Exception:
-                # A lost push is harmless: the next access refetches.
-                log.debug("catalog invalidation failed", exc_info=True)
-
+    def _update(self, name: str) -> None:
         try:
-            return asyncio.run_coroutine_threadsafe(_invalidate(), loop)
-        except RuntimeError:
-            # Loop closed (catalog shut down); the next connect refetches. A stopped but
-            # unclosed loop raises nothing and leaves the future pending.
-            log.debug("catalog invalidate skipped: loop not running")
-            return None
-
-
-async def open_catalog(
-    *namespaces: Mapping[str, Any],
-    invalidator: Optional["CatalogInvalidator"] = None,
-    catalog: str = CATALOG,
-) -> duckdb.DuckDBPyConnection:
-    """Must be awaited on the loop that serves the providers."""
-    ns = Namespaces(*namespaces)
-    con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
-    load_n6k_server(con)
-    load_vcatprovider(con)
-    con.execute(f"ATTACH ':memory:' AS {catalog} (TYPE vcatprovider)")
-    register_provider(con, catalog=catalog, schema_name=DEFAULT_SCHEMA, provider=DataFrameProvider(ns))
-    register_provider(con, catalog=catalog, schema_name=METADATA_SCHEMA, provider=MetadataProvider(ns))
-    # Off the loop: registration runs SQL that calls back into the providers,
-    # which are marshalled to this loop and would deadlock it.
-    await asyncio.to_thread(
-        register_table_functions,
-        con,
-        catalog=catalog,
-        functions=table_functions(ns, invalidator),
-        main_loop=asyncio.get_running_loop(),
-    )
-    return con
+            frame = self.namespaces.frame(name)
+        except KeyError:
+            frame = None
+        if frame is not None and name in RPCS:
+            log.warning("not serving DataFrame %r: %s.%s is an RPC", name, DEFAULT_SCHEMA, name)
+            frame = None
+        if frame is not None:
+            try:
+                self.db.table(
+                    f"{DEFAULT_SCHEMA}.{name}",
+                    lambda: _to_arrow(self.namespaces.frame(name)),
+                    returns=_to_arrow(frame).schema,
+                    cache=False,
+                    replace=True,
+                )
+                self._served.add(name)
+                return
+            except Exception as exc:
+                log.warning("not serving DataFrame %r: %s", name, exc)
+        if name in self._served:
+            self.db.remove_table(f"{DEFAULT_SCHEMA}.{name}")
+            self._served.discard(name)

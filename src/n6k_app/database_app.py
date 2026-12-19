@@ -9,25 +9,20 @@ from starlette.routing import WebSocketRoute
 from starlette.websockets import WebSocket
 
 from n6k_app.discover import load_database_file
-from n6k_app.serve import serve_databases
+from n6k_app.serve import build_server, serve_databases
 
 
 def database_app(py_file: str | Path) -> Starlette:
     name = Path(py_file).stem
     databases, actions = load_database_file(py_file)
+    server = build_server(databases)
 
     @asynccontextmanager
     async def lifespan(_app: Starlette) -> AsyncIterator[None]:
-        for db in databases.values():
-            db.start()
-        try:
-            yield
-        finally:
-            for db in databases.values():
-                db.close()
+        await server.wait_until_open()
+        yield
 
     async def ws_endpoint(ws: WebSocket) -> None:
-        await ws.accept()
-        await serve_databases(ws, name, databases, actions)
+        await serve_databases(ws, name, server, databases, actions)
 
     return Starlette(lifespan=lifespan, routes=[WebSocketRoute("/ws", ws_endpoint)])

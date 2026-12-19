@@ -17,18 +17,14 @@ from n6k_protocol.protocol import (
     FT_OPEN,
     FT_OPEN_ACK,
     FT_PUSH,
-    FT_RESP_END,
     OP_CATALOG_INVALIDATED,
 )
 from n6k_app.kernel.capture import Capture
 from n6k_app.kernel.kernel import Kernel
 from n6k_app.kernel.socket_kernel import listen
-from tests.n6k_app.test_socket_app import _ClientConn, _dial, _extensions_loadable, _scan_req
-
-pytestmark = pytest.mark.skipif(
-    not _extensions_loadable(),
-    reason="virtual_catalog/n6k_server could not be loaded; set N6K_EXTENSION_DIR to a local build",
-)
+from n6k_app.ws_relay import build_relay_app
+from tests.n6k_app.live import rows, running
+from tests.n6k_app.test_socket_app import _ClientConn, _dial
 
 
 def _kind(msg: dict[str, Any]) -> str | None:
@@ -42,6 +38,16 @@ async def _notifications(client: _ClientConn, until: str, cell_id: str | None = 
         out.append(msg)
         if _kind(msg) == until and (cell_id is None or msg["params"].get("cell_id") == cell_id):
             return out
+
+
+async def _query(path: str, catalog: str, sql: str) -> list[tuple[Any, ...]]:
+    """``sql`` by a DuckDB client attached through a WebSocket relay to the kernel's socket."""
+
+    def query() -> list[tuple[Any, ...]]:
+        with running(build_relay_app(path)) as at:
+            return rows(at, catalog, sql)
+
+    return await asyncio.to_thread(query)
 
 
 async def _execute(client: _ClientConn, cell_id: str, code: str) -> list[dict[str, Any]]:
@@ -74,9 +80,7 @@ async def test_exec_and_catalog_share_one_connection_and_survive_reconnect() -> 
 
         await client.send({"t": FT_OPEN, "ns": 1, "catalog": "kernel"})
         await client.await_frame(lambda h: h["t"] == FT_OPEN_ACK and h.get("ns") == 1)
-        await client.send(_scan_req(1, 1, "kernel", "df"))
-        await client.await_frame(lambda h: h["t"] == FT_RESP_END and h.get("ns") == 1)
-        assert client.arrow_rows(req_id=1, ns=1) == 3
+        assert await _query(path, "kernel", "SELECT count(*) FROM kernel.main.df") == [(3,)]
 
         await _execute(client, "c1b", "df2 = df")
         await client.await_frame(lambda h: h["t"] == FT_PUSH and h.get("op") == OP_CATALOG_INVALIDATED)
@@ -104,9 +108,7 @@ async def test_serves_a_custom_catalog_name() -> None:
 
         await client.send({"t": FT_OPEN, "ns": 1, "catalog": "nb1"})
         await client.await_frame(lambda h: h["t"] == FT_OPEN_ACK and h.get("ns") == 1)
-        await client.send(_scan_req(1, 1, "nb1", "df"))
-        await client.await_frame(lambda h: h["t"] == FT_RESP_END and h.get("ns") == 1)
-        assert client.arrow_rows(req_id=1, ns=1) == 2
+        assert await _query(path, "nb1", "SELECT count(*) FROM nb1.main.df") == [(2,)]
 
         await _execute(client, "c2", "df2 = df")
         await client.await_frame(lambda h: h["t"] == FT_PUSH and h.get("op") == OP_CATALOG_INVALIDATED)
@@ -313,7 +315,7 @@ async def test_listen_broadcasts_output_and_shares_the_namespace() -> None:
             await client.send({"t": FT_OPEN, "ns": 1, "catalog": "kernel"})
             await client.await_frame(lambda h: h["t"] == FT_OPEN_ACK and h.get("ns") == 1)
 
-        msgs = await _execute(a, "c1", "x = 41\nx + 1")
+        msgs = await _execute(a, "c1", "import pandas as pd\ndf = pd.DataFrame({'a': [1]})\nx = 41\nx + 1")
         assert msgs[2]["params"]["data"] == "42"
         seen_by_b = await _notifications(b, "completed", "c1")
         assert seen_by_b == msgs

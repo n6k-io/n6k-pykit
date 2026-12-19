@@ -13,12 +13,13 @@ from concurrent.futures import Future
 from itertools import count
 from typing import Any, Optional
 
-from n6k_server.context import Connection
-from n6k_server.jsonrpc import INTERNAL_ERROR, INVALID_PARAMS, JsonRpc, JsonRpcError
-from n6k_server.pump import LiveServe
+from collections.abc import Set
 
+from n6k_fusion import TextSession
+
+from n6k_app.jsonrpc import INTERNAL_ERROR, INVALID_PARAMS, JsonRpc, JsonRpcError
 from n6k_app.kernel.capture import CELL, display
-from n6k_app.kernel.catalog import CATALOG, DEFAULT_SCHEMA, CatalogInvalidator
+from n6k_app.kernel.catalog import CATALOG, KernelCatalog, Namespaces
 from n6k_app.kernel.gate import OutputGate
 from n6k_app.kernel.state import KernelState
 from n6k_app.kernel.worker import Worker
@@ -27,19 +28,19 @@ log = logging.getLogger(__name__)
 
 CELL_BUSY = -32001
 
-_Done = tuple[dict[str, bool], list[Future[bool]]]
+_Done = tuple[dict[str, bool], list[Future[None]]]
 
 
 class Kernel:
     def __init__(self, catalog: str = CATALOG) -> None:
-        self.catalog = catalog
+        self.name = catalog
         self.global_vars: dict[str, Any] = {"display": display}
         self.local_vars: dict[str, Any] = {}
-        self.invalidator = CatalogInvalidator(catalog)
+        self.catalog = KernelCatalog(Namespaces(self.global_vars, self.local_vars))
         self._workers: dict[str, Worker] = {}
         self._active: dict[str, tuple[Worker, int]] = {}
         self._waiters: dict[int, asyncio.Future[_Done]] = {}
-        self._targets: list[tuple[Any, asyncio.AbstractEventLoop, Connection]] = []
+        self._targets: list[tuple[TextSession, asyncio.AbstractEventLoop]] = []
         self.gate = OutputGate()
         self.state = KernelState()
         self._lock = threading.Lock()
@@ -60,6 +61,7 @@ class Kernel:
                 code = f.read()
         log.info("applying N6K_SEED")
         exec(compile(code, "<n6k_seed>", "exec"), self.global_vars)
+        self.catalog.refresh()
 
     def emit(self, method: str, params: dict[str, Any], run: Optional[int] = None) -> None:
         """Callable from any thread."""
@@ -85,16 +87,17 @@ class Kernel:
             params = {**params, "seq": self._seq}
             self.state.apply(method, params)
             sent = []
-            for _ws, loop, connection in self._targets:
+            text = json.dumps({"jsonrpc": "2.0", "method": method, "params": params})
+            for session, loop in self._targets:
                 try:
-                    sent.append(asyncio.run_coroutine_threadsafe(connection.notify(method, params), loop))
+                    sent.append(asyncio.run_coroutine_threadsafe(_send(session, text), loop))
                 except RuntimeError:
                     dropped.append(method)
             if method == "process.status" and params["state"] == "completed":
                 self._finish(params, sent)
         return dropped
 
-    def _finish(self, params: dict[str, Any], sent: list[Future[bool]]) -> None:
+    def _finish(self, params: dict[str, Any], sent: list[Future[None]]) -> None:
         _worker, run = self._active.pop(params["cell_id"])
         waiter = self._waiters.get(run)
         if waiter is None:
@@ -167,17 +170,20 @@ class Kernel:
         except (ValueError, SystemError) as exc:
             raise JsonRpcError(INTERNAL_ERROR, f"could not interrupt {cell_id!r}: {exc}") from exc
 
-    def _bindings_changed(self) -> None:
-        self.invalidator.invalidate([DEFAULT_SCHEMA])
+    def _bindings_changed(self, names: Set[str]) -> None:
+        self.catalog.update(names)
 
-    async def on_serve(self, ws: Any, handle: LiveServe) -> None:
-        self._targets = [*self._targets, (ws, asyncio.get_running_loop(), handle.connection)]
-        await handle.connection.notify(
-            "process.ready", {"language": "python", "version": sys.version, "executable": sys.executable}
-        )
+    async def connect(self, session: TextSession) -> None:
+        self._targets = [*self._targets, (session, asyncio.get_running_loop())]
+        ready = {"language": "python", "version": sys.version, "executable": sys.executable}
+        await session.send(json.dumps({"jsonrpc": "2.0", "method": "process.ready", "params": ready}))
 
-    def disconnect(self, ws: Any) -> None:
-        self._targets = [t for t in self._targets if t[0] is not ws]
+    def disconnect(self, session: TextSession) -> None:
+        self._targets = [t for t in self._targets if t[0] is not session]
+
+
+async def _send(session: TextSession, text: str) -> None:
+    await session.send(text)
 
 
 def _json_safe_display(params: dict[str, Any]) -> dict[str, Any]:

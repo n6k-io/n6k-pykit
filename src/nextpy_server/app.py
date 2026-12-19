@@ -18,15 +18,24 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     _log.debug("nextpy lifespan: starting")
     boot_task = None
     if os.environ.get("N6K_DEV") == "1":
-        from nextpy_server.dev import start_watcher, startup_rebuild
+        from nextpy_server.dev import start_watcher, startup_rebuild, write_types
 
         # Build in the background so the port binds immediately; the watcher starts
         # only after the initial build so the two never race over build/public.
         async def _dev_boot() -> None:
-            await startup_rebuild(app)
-            await start_watcher()
+            try:
+                await startup_rebuild(app)
+                # Opens databases, which may take long: no page waits for it.
+                await asyncio.gather(start_watcher(), write_types(app))
+            except Exception:
+                _log.exception("dev startup failed")
 
         boot_task = asyncio.create_task(_dev_boot())
+
+    # Duck-typed, as `_n6k_prepare_manifest` is. One that raises keeps the server from starting.
+    startup = getattr(app.state, "_n6k_startup", None)
+    if startup is not None:
+        await startup(app)
 
     _log.debug("nextpy lifespan: yielding")
     yield

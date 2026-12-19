@@ -6,41 +6,38 @@ import json
 import sys
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Annotated, Any, Iterator
+from typing import Any, Iterator
 
 import pytest
 from fastapi import FastAPI
 from n6k_protocol.engine import pack_frame, unpack_frame
 from n6k_protocol.protocol import (
-    FT_ERR,
     FT_HELLO,
     FT_HELLO_ACK,
-    FT_OPEN,
-    FT_REQ,
-    FT_RESP_END,
     N6K_PROTOCOL_VERSION,
-    OP_QUERY,
 )
 from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from n6k_app import Database, Session, action
+from n6k_app import action
 from n6k_app.discover import discover_app
 from n6k_app.text_app import build_text_app
 
 _DATA_PY = """
-import pyarrow as pa
-from n6k_app import Database, Session, action
-from n6k_server.jsonrpc import JsonRpcError
+import threading
 
-db = Database()
-seen = []
+from n6k_fusion import PythonDatabase, session
+from n6k_app import action
+from n6k_app.jsonrpc import JsonRpcError
+
+db = PythonDatabase()
+go = threading.Event()
 
 
 @action
-def add(a: int, b: int, session: Session) -> int:
+def add(a: int, b: int) -> int:
     \"\"\"Add two numbers.\"\"\"
-    seen.append(session)
+    session()["sum"] = a + b
     return a + b
 
 
@@ -54,10 +51,30 @@ def refuse() -> None:
     raise JsonRpcError(4001, "nope")
 
 
-@db.rpc(returns=pa.schema([("x", pa.int64())]))
-def probe(session: Session) -> pa.Table:
-    seen.append(session)
-    return pa.table({"x": [1]})
+@action
+def wait() -> str:
+    assert go.wait(10)
+    return "waited"
+
+
+@action
+def release() -> None:
+    go.set()
+
+
+@db.rpc("probe", returns={"x": int})
+def probe():
+    return {"x": [session()["sum"]]}
+
+
+@action
+def probe_sql() -> str:
+    return probe.ref()
+
+
+@action
+async def probe_sum_sql() -> str:
+    return f"SELECT sum(x) FROM ({probe.ref()})"
 """
 
 _PAGE_PY = """
@@ -83,25 +100,6 @@ _PAGE_MDX = "# Sales\n\nThe quarter so far.\n"
 _PAGE_TSX = "export default function Page() {\n  return <h1>hi</h1>;\n}\n"
 
 
-def _extensions_loadable() -> bool:
-    import duckdb
-    from n6k_server.extension import load_n6k_server
-    from virtual_catalog.extension import load_vcatprovider
-
-    con = duckdb.connect(config={"allow_unsigned_extensions": "true"})
-    try:
-        load_n6k_server(con)
-        load_vcatprovider(con)
-    except Exception:
-        return False
-    finally:
-        con.close()
-    return True
-
-
-pytestmark = pytest.mark.skipif(not _extensions_loadable(), reason="needs the n6k_server extension")
-
-
 @pytest.fixture
 def app_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> Iterator[Path]:
     pkg = "textapp" + "".join(ch for ch in request.node.name if ch.isalnum())
@@ -112,7 +110,7 @@ def app_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.Fix
     (path / "bad").mkdir()
     (path / "bad" / "page.py").write_text(_BAD_PAGE_PY)
     (path / "dataonly").mkdir()
-    (path / "dataonly" / "data.py").write_text("from n6k_app import Database\n\ndb = Database()\n")
+    (path / "dataonly" / "data.py").write_text("from n6k_fusion import PythonDatabase\n\ndb = PythonDatabase()\n")
     (path / "mdx").mkdir()
     (path / "mdx" / "page.mdx").write_text(_PAGE_MDX)
     (path / "tsxonly").mkdir()
@@ -150,16 +148,10 @@ def _hello(ws: Any) -> list[str]:
 
 @contextmanager
 def _socket(app: FastAPI, path: str, *, hello: bool = True) -> Iterator[Any]:
-    """A logged-in socket, ended by a second HELLO (a protocol error) so the serve
-    unwinds before the test does."""
     with TestClient(app).websocket_connect(path) as ws:
         if hello:
             _hello(ws)
         yield ws
-        ws.send_bytes(_hello_frame())
-        with pytest.raises(WebSocketDisconnect):
-            while True:
-                ws.receive_bytes()
 
 
 def _recv_text(ws: Any) -> dict[str, Any]:
@@ -177,14 +169,6 @@ def _call(ws: Any, req_id: int, method: str, params: Any = None) -> dict[str, An
     reply = _recv_text(ws)
     assert reply["id"] == req_id, reply
     return reply
-
-
-def _query(ws: Any, req_id: int, sql: str) -> dict[str, Any]:
-    ws.send_bytes(pack_frame({"t": FT_REQ, "id": req_id, "ns": 1, "op": OP_QUERY, "sql": sql}))
-    while True:
-        header, _ = unpack_frame(ws.receive_bytes())
-        if header["t"] in (FT_RESP_END, FT_ERR) and header.get("id") == req_id:
-            return dict(header)
 
 
 def test_hello_grants_jsonrpc_and_mcp(app: FastAPI) -> None:
@@ -215,17 +199,21 @@ def test_actions_answer_over_jsonrpc(app: FastAPI) -> None:
         assert _call(ws, 1, "add", {"a": 2, "b": 3})["result"] == 5
         assert _call(ws, 2, "double", {"n": 4})["result"] == 8
         assert _call(ws, 3, "refuse")["error"] == {"code": 4001, "message": "nope"}
-        assert _call(ws, 4, "add", {"a": 1, "b": 2, "session": None})["error"]["code"] == -32602
+        assert _call(ws, 4, "add", {"a": 1, "b": 2, "c": None})["error"]["code"] == -32602
 
 
-def test_an_action_and_an_rpc_share_the_connection_session(app: FastAPI, app_dir: Path) -> None:
-    seen = sys.modules[f"{app_dir.name}.data"].seen
+def test_a_slow_action_holds_up_no_other(app: FastAPI) -> None:
     with _socket(app, "/ws") as ws:
-        ws.send_bytes(pack_frame({"t": FT_OPEN, "ns": 1, "catalog": "db"}))
-        _call(ws, 1, "add", {"a": 1, "b": 1})
-        assert _query(ws, 7, "SELECT * FROM db.probe()")["t"] == FT_RESP_END
-    assert len(seen) == 2 and seen[0] is seen[1]
-    assert seen[0].catalog == "db"
+        ws.send_text(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "wait"}))
+        ws.send_text(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "release"}))
+        assert {_recv_text(ws)["id"], _recv_text(ws)["id"]} == {1, 2}
+
+
+def test_a_ref_is_sql_in_an_action(app: FastAPI) -> None:
+    sql = 'SELECT * FROM "db"."main"."probe"()'
+    with _socket(app, "/ws") as ws:
+        assert _call(ws, 1, "probe_sql")["result"] == sql
+        assert _call(ws, 2, "probe_sum_sql")["result"] == f"SELECT sum(x) FROM ({sql})"
 
 
 def _mcp_init(ws: Any) -> None:
@@ -248,11 +236,11 @@ def _show_page(ws: Any, arguments: dict[str, Any]) -> dict[str, Any]:
     return dict(json.loads(result["content"][0]["text"]))
 
 
-def test_actions_are_mcp_tools_without_injected_params(app: FastAPI) -> None:
+def test_actions_are_mcp_tools(app: FastAPI) -> None:
     with _socket(app, "/ws") as ws:
         _mcp_init(ws)
         tools = {t["name"]: t for t in _call(ws, 2, "tools/list", {})["result"]["tools"]}
-        assert set(tools) == {"add", "double", "refuse", "show_page"}
+        assert {"add", "double", "refuse", "show_page"} <= set(tools)
         assert set(tools["add"]["inputSchema"]["properties"]) == {"a", "b"}
         assert tools["add"]["description"] == "Add two numbers."
         result = _call(ws, 3, "tools/call", {"name": "add", "arguments": {"a": 2, "b": 5}})["result"]
@@ -301,11 +289,12 @@ def test_show_page_is_not_a_jsonrpc_method(app: FastAPI) -> None:
         assert _call(ws, 1, "show_page", {"state": {}})["error"]["code"] == -32601
 
 
-def test_text_before_login_is_dropped(app: FastAPI) -> None:
-    with _socket(app, "/ws", hello=False) as ws:
+def test_text_before_hello_is_refused(app: FastAPI) -> None:
+    with TestClient(app).websocket_connect("/ws") as ws:
         ws.send_text(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "add", "params": {"a": 1, "b": 1}}))
-        _hello(ws)
-        assert _call(ws, 2, "add", {"a": 1, "b": 2})["result"] == 3
+        with pytest.raises(WebSocketDisconnect):
+            while True:
+                ws.receive_bytes()
 
 
 def test_a_page_with_neither_file_closes_4404(app: FastAPI) -> None:
@@ -325,41 +314,18 @@ def _other_go() -> None:
 
 def test_an_action_name_shared_by_two_actions_is_refused() -> None:
     with pytest.raises(ValueError, match=r"'go' by \['_go', '_other_go'\]"):
-        build_text_app("p", {}, [action("go")(_go), action("go")(_other_go)], {}, None)
+        build_text_app("p", {}, [action("go")(_go), action("go")(_other_go)], None)
 
 
 def test_an_action_named_render_is_refused_on_a_page() -> None:
     actions = [action("render")(_go)]
     with pytest.raises(ValueError, match="render"):
-        build_text_app("p", {}, actions, {}, lambda state: {})
-    build_text_app("p", {}, actions, {}, None)
+        build_text_app("p", {}, actions, lambda state: {})
+    build_text_app("p", {}, actions, None)
 
 
 def test_an_action_named_show_page_is_refused_on_a_page() -> None:
     actions = [action("show_page")(_go)]
     with pytest.raises(ValueError, match="show_page"):
-        build_text_app("p", {}, actions, {}, None, lambda state: {})
-    build_text_app("p", {}, actions, {}, None)
-
-
-def _session_only(session: Session) -> None:
-    pass
-
-
-def test_a_bare_session_needs_exactly_one_database() -> None:
-    dbs = {"a": Database(), "b": Database()}
-    with pytest.raises(TypeError, match="Annotated"):
-        build_text_app("p", dbs, [action(_session_only)], {}, None)
-    build_text_app("p", {"a": dbs["a"]}, [action(_session_only)], {}, None)
-
-
-_ELSEWHERE = Database()
-
-
-def _other_db(session: Annotated[Session, _ELSEWHERE]) -> None:
-    pass
-
-
-def test_an_action_for_a_database_the_page_does_not_serve_is_refused() -> None:
-    with pytest.raises(TypeError, match="does not serve"):
-        build_text_app("p", {"a": Database()}, [action(_other_db)], {}, None)
+        build_text_app("p", {}, actions, None, lambda state: {})
+    build_text_app("p", {}, actions, None)
